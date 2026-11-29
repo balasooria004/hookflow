@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: HookFlow API
-  version: 0.2.0
+  version: 0.3.0
   description: |
     Reliable multi-tenant webhook delivery infrastructure.
 
@@ -20,8 +20,9 @@ info:
     **Errors** always use the `Error` envelope. **Lists** use opaque cursor
     pagination: pass `next_cursor` back as `cursor`.
 
-    Phase 2 scope: auth, organizations, members, API keys, endpoints, events, audit logs.
-    Deliveries, replay, dead letters and analytics arrive in later phases.
+    Scope as of Phase 3: auth, organizations, members, API keys, endpoints, events, deliveries
+    (read-only, with attempt history) and audit logs. The outgoing webhook request is described
+    under `webhooks`. Replay, dead-letter management and analytics arrive in later phases.
 servers:
   - url: http://localhost:8080
 security:
@@ -32,6 +33,7 @@ tags:
   - name: api-keys
   - name: endpoints
   - name: events
+  - name: deliveries
   - name: audit
   - name: operations
 
@@ -472,6 +474,93 @@ paths:
                       deliveries: { type: array, items: { $ref: "#/components/schemas/DeliverySummary" } }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /api/v1/deliveries:
+    get:
+      tags: [deliveries]
+      summary: List deliveries
+      operationId: listDeliveries
+      x-required-permission: deliveries:read
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/DeliveryStatus" } }
+        - { name: endpoint_id, in: query, schema: { type: string, format: uuid } }
+        - { name: event_id, in: query, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: OK (newest first)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
+                  next_cursor: { type: [string, "null"] }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/deliveries/{id}:
+    get:
+      tags: [deliveries]
+      summary: Get a delivery with its attempt history
+      operationId: getDelivery
+      x-required-permission: deliveries:read
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Delivery"
+                  - type: object
+                    properties:
+                      attempts: { type: array, items: { $ref: "#/components/schemas/DeliveryAttempt" } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/deliveries/{id}/attempts:
+    get:
+      tags: [deliveries]
+      summary: List the attempts of a delivery
+      operationId: listDeliveryAttempts
+      x-required-permission: deliveries:read
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: OK (oldest first)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/DeliveryAttempt" } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/endpoints/{id}/deliveries:
+    get:
+      tags: [deliveries]
+      summary: List deliveries of an endpoint
+      operationId: listEndpointDeliveries
+      x-required-permission: deliveries:read
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/DeliveryStatus" } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: OK (newest first)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
+                  next_cursor: { type: [string, "null"] }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /api/v1/audit-logs:
     get:
       tags: [audit]
@@ -521,6 +610,33 @@ paths:
       security: []
       responses:
         "200": { description: Prometheus text format, content: { text/plain: {} } }
+
+webhooks:
+  event:
+    post:
+      summary: Webhook delivered to a registered endpoint
+      description: |
+        Sent by the HookFlow worker to each endpoint subscribed to the event type.
+        Verify `X-HookFlow-Signature` (HMAC-SHA256 over `"<t>.<raw body>"`, 5-minute window;
+        see `pkg/webhook`) and deduplicate on `X-HookFlow-Event-Id` — delivery is at-least-once.
+        Respond 2xx to acknowledge. 408/425/429/5xx, timeouts and connection errors are retried;
+        other statuses (including 3xx, which is not followed) fail the delivery.
+      operationId: receiveWebhook
+      security: []
+      parameters:
+        - { name: X-HookFlow-Signature, in: header, required: true, schema: { type: string, example: "t=1795958266,v1=5257a869e7..." } }
+        - { name: X-HookFlow-Event-Id, in: header, required: true, schema: { type: string, format: uuid } }
+        - { name: X-HookFlow-Event-Type, in: header, required: true, schema: { type: string } }
+        - { name: X-HookFlow-Delivery-Id, in: header, required: true, schema: { type: string, format: uuid } }
+        - { name: X-HookFlow-Attempt, in: header, required: true, schema: { type: integer, minimum: 1 } }
+        - { name: X-HookFlow-Replay-Of, in: header, required: false, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookPayload" }
+      responses:
+        "2XX": { description: Acknowledged }
 
 components:
   securitySchemes:
@@ -641,6 +757,55 @@ components:
         replay_of_delivery_id: { type: [string, "null"], format: uuid }
         completed_at: { type: [string, "null"], format: date-time }
         created_at: { type: string, format: date-time }
+    DeliveryStatus:
+      type: string
+      enum: [pending, processing, delivered, retry_scheduled, failed, cancelled]
+      description: "`failed` is the dead-letter state."
+    Delivery:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        event_id: { type: string, format: uuid }
+        event_type: { type: string }
+        endpoint_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/DeliveryStatus" }
+        attempt_count: { type: integer }
+        next_attempt_at: { type: [string, "null"], format: date-time, description: Set while pending or retry_scheduled }
+        last_attempt_at: { type: [string, "null"], format: date-time }
+        last_status_code: { type: [integer, "null"] }
+        last_error: { type: [string, "null"] }
+        failure_reason:
+          type: [string, "null"]
+          examples: [max_attempts_exceeded, non_retryable_status, destination_blocked, endpoint_disabled, endpoint_deleted]
+        replay_of_delivery_id: { type: [string, "null"], format: uuid }
+        completed_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    DeliveryAttempt:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        attempt_number: { type: integer }
+        outcome: { type: string, enum: [success, retryable_failure, permanent_failure, abandoned] }
+        request_url: { type: string }
+        request_headers: { type: object, additionalProperties: { type: string } }
+        response_status: { type: [integer, "null"] }
+        response_headers: { type: [object, "null"], additionalProperties: { type: string } }
+        response_body: { type: [string, "null"], description: First 4 KiB }
+        error: { type: [string, "null"] }
+        duration_ms: { type: [integer, "null"] }
+        worker_id: { type: string }
+        started_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    WebhookPayload:
+      type: object
+      description: Identical for every attempt and replay of the same event.
+      properties:
+        id: { type: string, format: uuid, description: Event ID }
+        type: { type: string, example: payment.completed }
+        created_at: { type: string, format: date-time }
+        data: { type: object }
+        metadata: { type: object }
     AuditLog:
       type: object
       properties:

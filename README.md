@@ -7,10 +7,11 @@ Applications such as the demo e-commerce platform **ShopSphere** send business e
 out to the organization's registered endpoints, signs and delivers it asynchronously, retries failures
 with backoff, moves exhausted deliveries to a dead-letter queue, and supports replay.
 
-> **Status: Phase 2 of 6 complete.** Organizations, authentication (JWT + API keys), RBAC,
-> endpoint management, durable idempotent event ingestion with fan-out, and audit logging work.
-> Events are stored with `pending` deliveries, but **nothing is delivered yet**: the delivery
-> engine arrives in Phase 3. See [Roadmap](#roadmap).
+> **Status: Phase 3 of 6 complete.** Events are ingested durably and delivered asynchronously
+> by a concurrent worker pool, with HMAC-signed requests, an SSRF-safe client, lease-based claiming,
+> attempt history, basic retries on the organization's schedule, and a dead-letter state (`failed`).
+> **Not yet:** retry jitter and `Retry-After`, dead-letter and replay APIs, the lease reaper for
+> crashed workers, and the Redis-down fallback (Phase 4). See [Roadmap](#roadmap).
 
 ## Architecture in one paragraph
 
@@ -88,6 +89,42 @@ curl -s -X POST $API/events -H "Authorization: Bearer $KEY" -H 'Content-Type: ap
 | SSRF | https only, resolved addresses must be public; see [docs/architecture/ssrf.md](docs/architecture/ssrf.md) |
 | Audit | control-plane changes are written to `audit_logs` in the same transaction; rows are immutable |
 
+## Receiving webhooks
+
+Every delivery is an HTTP `POST` with a JSON body that is identical for every attempt and replay of an event:
+
+```json
+{"id": "<event id>", "type": "payment.completed", "created_at": "2026-11-22T10:00:00Z",
+ "data": {"payment_id": "PAY-1024", "amount": 150}, "metadata": {}}
+```
+
+| Header | Meaning |
+|---|---|
+| `X-HookFlow-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` |
+| `X-HookFlow-Event-Id` | stable across retries and replays — **deduplicate on this** |
+| `X-HookFlow-Delivery-Id` | stable across retries of one delivery; new for each replay |
+| `X-HookFlow-Attempt` | 1, 2, 3, … |
+| `X-HookFlow-Event-Type` | e.g. `payment.completed` |
+| `X-HookFlow-Replay-Of` | only on replays: the original delivery ID |
+
+Verify signatures with the [`pkg/webhook`](pkg/webhook) package (or reimplement it: it is about 20 lines):
+
+```go
+body, err := webhook.VerifyRequest(r, endpointSecret, 1<<20) // checks HMAC + 5-minute timestamp window
+if err != nil {
+    http.Error(w, "invalid signature", http.StatusUnauthorized)
+    return
+}
+```
+
+Respond with any **2xx** within the delivery timeout (10 s by default). **408, 425, 429 and 5xx**
+responses, timeouts and connection errors are retried on the organization's schedule. Any other
+status, including 3xx (redirects are not followed), fails the delivery immediately. Delivery is
+**at-least-once and unordered**, so make your handler idempotent.
+
+Deliveries and their full attempt history are available at `GET /api/v1/deliveries`,
+`GET /api/v1/deliveries/{id}` and `GET /api/v1/endpoints/{id}/deliveries`.
+
 ## Operational endpoints
 
 | Endpoint | Meaning |
@@ -146,6 +183,14 @@ configuration fails fast at startup, with every problem reported at once. Secret
 | `MAX_EVENT_PAYLOAD_BYTES` | `262144` | event request body limit |
 | `ALLOW_INSECURE_HTTP` | `false` | allow `http://` endpoints (refused in production) |
 | `SSRF_ALLOWED_CIDRS` | empty | private ranges allowed as destinations (local demo only) |
+| `WORKER_CONCURRENCY` | `20` | deliveries processed in parallel per worker process |
+| `DELIVERY_TIMEOUT` | `10s` | end-to-end timeout of one HTTP attempt |
+| `LEASE_DURATION` | `60s` | how long a claimed delivery belongs to a worker (≥ timeout + 10s) |
+| `RELAY_POLL_INTERVAL` / `RELAY_BATCH_SIZE` | `500ms` / `200` | outbox relay pacing |
+| `REDISPATCH_AFTER` | `30s` | re-publish dispatched-but-unclaimed deliveries (lost messages) |
+| `STREAM_NAME` / `STREAM_GROUP` / `STREAM_MAX_LEN` | `hookflow:deliveries` / `hookflow-workers` / `100000` | Redis Stream settings |
+
+The worker also requires `ENCRYPTION_KEY`: it decrypts endpoint secrets to sign requests.
 
 With `ENVIRONMENT=production` the API refuses to start with the `.env.example` placeholder secrets.
 
@@ -183,7 +228,7 @@ scripts/        developer scripts
 |---|---|---|
 | 1 | Foundation: structure, config, PostgreSQL/Redis, migrations, health, metrics, Docker, CI | ✅ done |
 | 2 | Organizations, auth (JWT + API keys), RBAC, endpoints, event ingestion, idempotency, audit log | ✅ done |
-| 3 | Delivery engine: relay, Redis Streams, leases, worker pool, HMAC signing, SSRF-safe client | ⏳ next |
-| 4 | Retries with backoff/jitter, dead-letter queue, replay, crash recovery, graceful worker shutdown | planned |
+| 3 | Delivery engine: relay, Redis Streams, leases, worker pool, HMAC signing, SSRF-safe client | ✅ done |
+| 4 | Retries with backoff/jitter, dead-letter queue, replay, crash recovery, graceful worker shutdown | ⏳ next |
 | 5 | Metrics, analytics, rate limits, retention, security hardening, k6 load tests | planned |
 | 6 | ShopSphere demo with mock receivers, full API docs, diagrams | planned |
