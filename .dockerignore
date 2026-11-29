@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+bin
+out
+docs
+tests/load/results
+*.exe
+*.test
+*.out

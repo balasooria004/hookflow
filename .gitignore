@@ -1,0 +1,21 @@
+# Binaries and build output
+/bin/
+/out/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Load test results
+/tests/load/results/

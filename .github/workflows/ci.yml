@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd internal migrations tests)" || (gofmt -l cmd internal migrations tests; exit 1)
+      - name: go vet
+        run: |
+          go vet ./...
+          go vet -tags=integration ./...
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Unit tests (race detector)
+        run: go test -race -count=1 ./...
+      - name: Integration tests (race detector, testcontainers)
+        run: go test -race -count=1 -tags=integration -v ./tests/integration/...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t hookflow:ci .
+      - name: Compose smoke test
+        run: |
+          cp .env.example .env
+          docker compose up -d --build --wait --wait-timeout 180
+          curl -fsS http://localhost:8080/health
+          curl -fsS http://localhost:8080/ready
+          curl -fsS http://localhost:9091/ready
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

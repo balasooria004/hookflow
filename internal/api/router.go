@@ -1,0 +1,119 @@
+// Package api assembles the HookFlow REST API: middleware chain, operational
+// endpoints and the versioned /api/v1 routes.
+package api
+
+import (
+	"log/slog"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"hookflow/internal/apikeys"
+	"hookflow/internal/audit"
+	"hookflow/internal/auth"
+	"hookflow/internal/delivery"
+	"hookflow/internal/endpoints"
+	"hookflow/internal/events"
+	"hookflow/internal/health"
+	"hookflow/internal/httpx"
+	"hookflow/internal/metrics"
+	"hookflow/internal/middleware"
+	"hookflow/internal/organization"
+)
+
+// Deps are the dependencies of the router.
+type Deps struct {
+	Logger      *slog.Logger
+	Health      *health.Handler
+	Registry    *prometheus.Registry
+	HTTPMetrics *metrics.HTTPMetrics
+	// V1 is nil in tests that only exercise operational endpoints.
+	V1 *V1Handlers
+}
+
+// V1Handlers are the domain handlers mounted under /api/v1.
+type V1Handlers struct {
+	Authenticator *auth.Authenticator
+	Organizations *organization.Handler
+	APIKeys       *apikeys.Handler
+	Endpoints     *endpoints.Handler
+	Events        *events.Handler
+	Deliveries    *delivery.Handler
+	Audit         *audit.Handler
+}
+
+// NewRouter returns the root HTTP handler.
+//
+// Middleware order matters: the request ID is assigned first so every log line
+// carries it; access logging and metrics wrap the recoverer so that a panic is
+// still recorded as a 500.
+func NewRouter(d Deps) http.Handler {
+	r := chi.NewRouter()
+	r.Use(
+		middleware.RequestID,
+		middleware.ClientIP,
+		middleware.AccessLog(d.Logger),
+		d.HTTPMetrics.Middleware,
+		middleware.Recoverer(d.Logger),
+	)
+
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteError(w, r, http.StatusNotFound, httpx.CodeNotFound, "resource not found")
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteError(w, r, http.StatusMethodNotAllowed, httpx.CodeMethodNotAllowed, "method not allowed")
+	})
+
+	r.Get("/health", d.Health.Live)
+	r.Get("/ready", d.Health.Ready)
+	r.Method(http.MethodGet, "/metrics", metrics.Handler(d.Registry))
+
+	if d.V1 != nil {
+		r.Route("/api/v1", func(r chi.Router) { mountV1(r, d.V1) })
+	}
+	return r
+}
+
+// mountV1 declares every v1 route together with the permission it requires,
+// so the authorization model can be reviewed in one place.
+func mountV1(r chi.Router, h *V1Handlers) {
+	// Public.
+	r.Post("/auth/register", h.Organizations.Register)
+	r.Post("/auth/login", h.Organizations.Login)
+
+	// Authenticated (JWT or API key).
+	r.Group(func(r chi.Router) {
+		r.Use(h.Authenticator.Middleware)
+		need := auth.Require
+
+		r.With(need(auth.PermOrgRead)).Get("/organizations/me", h.Organizations.Get)
+		r.With(need(auth.PermOrgWrite)).Patch("/organizations/me", h.Organizations.Update)
+		r.With(need(auth.PermMembersRead)).Get("/organizations/me/members", h.Organizations.ListMembers)
+		r.With(need(auth.PermMembersWrite)).Post("/organizations/me/members", h.Organizations.AddMember)
+		r.With(need(auth.PermMembersWrite)).Patch("/organizations/me/members/{userID}", h.Organizations.UpdateMember)
+		r.With(need(auth.PermMembersWrite)).Delete("/organizations/me/members/{userID}", h.Organizations.RemoveMember)
+
+		r.With(need(auth.PermAPIKeysWrite)).Post("/api-keys", h.APIKeys.Create)
+		r.With(need(auth.PermAPIKeysRead)).Get("/api-keys", h.APIKeys.List)
+		r.With(need(auth.PermAPIKeysWrite)).Delete("/api-keys/{id}", h.APIKeys.Revoke)
+
+		r.With(need(auth.PermEventsWrite)).Post("/events", h.Events.Ingest)
+		r.With(need(auth.PermEventsRead)).Get("/events", h.Events.List)
+		r.With(need(auth.PermEventsRead)).Get("/events/{id}", h.Events.Get)
+
+		r.With(need(auth.PermEndpointsWrite)).Post("/endpoints", h.Endpoints.Create)
+		r.With(need(auth.PermEndpointsRead)).Get("/endpoints", h.Endpoints.List)
+		r.With(need(auth.PermEndpointsRead)).Get("/endpoints/{id}", h.Endpoints.Get)
+		r.With(need(auth.PermEndpointsWrite)).Patch("/endpoints/{id}", h.Endpoints.Update)
+		r.With(need(auth.PermEndpointsWrite)).Delete("/endpoints/{id}", h.Endpoints.Delete)
+		r.With(need(auth.PermEndpointsWrite)).Post("/endpoints/{id}/rotate-secret", h.Endpoints.RotateSecret)
+
+		r.With(need(auth.PermDeliveriesRead)).Get("/endpoints/{id}/deliveries", h.Deliveries.ListForEndpoint)
+		r.With(need(auth.PermDeliveriesRead)).Get("/deliveries", h.Deliveries.List)
+		r.With(need(auth.PermDeliveriesRead)).Get("/deliveries/{id}", h.Deliveries.Get)
+		r.With(need(auth.PermDeliveriesRead)).Get("/deliveries/{id}/attempts", h.Deliveries.Attempts)
+
+		r.With(need(auth.PermAuditRead)).Get("/audit-logs", h.Audit.List)
+	})
+}
