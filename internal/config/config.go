@@ -139,6 +139,14 @@ type WorkerConfig struct {
 	StreamGroup     string
 	// StreamMaxLen approximately caps the Redis stream length.
 	StreamMaxLen int64
+	// ReaperInterval is how often expired leases (crashed workers) are
+	// reclaimed and pending stream messages of dead consumers are recovered.
+	ReaperInterval time.Duration
+	// ReclaimMinIdle is how long a stream message may stay unacknowledged
+	// before another consumer takes it over (XAUTOCLAIM).
+	ReclaimMinIdle time.Duration
+	// ReplayPollInterval is how often the worker looks for replay batches.
+	ReplayPollInterval time.Duration
 }
 
 // FromEnv loads configuration from the process environment.
@@ -185,17 +193,20 @@ func Load(lookup func(string) (string, bool), component Component) (Config, erro
 			PoolSize:     l.int("REDIS_POOL_SIZE", 20),
 		},
 		Worker: WorkerConfig{
-			ID:                l.str("WORKER_ID", defaultWorkerID()),
-			OpsAddr:           l.str("WORKER_OPS_ADDR", ":9091"),
-			Concurrency:       l.int("WORKER_CONCURRENCY", 20),
-			DeliveryTimeout:   l.duration("DELIVERY_TIMEOUT", 10*time.Second),
-			LeaseDuration:     l.duration("LEASE_DURATION", 60*time.Second),
-			RelayPollInterval: l.duration("RELAY_POLL_INTERVAL", 500*time.Millisecond),
-			RelayBatchSize:    l.int("RELAY_BATCH_SIZE", 200),
-			RedispatchAfter:   l.duration("REDISPATCH_AFTER", 30*time.Second),
-			StreamName:        l.str("STREAM_NAME", "hookflow:deliveries"),
-			StreamGroup:       l.str("STREAM_GROUP", "hookflow-workers"),
-			StreamMaxLen:      int64(l.int("STREAM_MAX_LEN", 100000)),
+			ID:                 l.str("WORKER_ID", defaultWorkerID()),
+			OpsAddr:            l.str("WORKER_OPS_ADDR", ":9091"),
+			Concurrency:        l.int("WORKER_CONCURRENCY", 20),
+			DeliveryTimeout:    l.duration("DELIVERY_TIMEOUT", 10*time.Second),
+			LeaseDuration:      l.duration("LEASE_DURATION", 60*time.Second),
+			RelayPollInterval:  l.duration("RELAY_POLL_INTERVAL", 500*time.Millisecond),
+			RelayBatchSize:     l.int("RELAY_BATCH_SIZE", 200),
+			RedispatchAfter:    l.duration("REDISPATCH_AFTER", 30*time.Second),
+			StreamName:         l.str("STREAM_NAME", "hookflow:deliveries"),
+			StreamGroup:        l.str("STREAM_GROUP", "hookflow-workers"),
+			StreamMaxLen:       int64(l.int("STREAM_MAX_LEN", 100000)),
+			ReaperInterval:     l.duration("REAPER_INTERVAL", 15*time.Second),
+			ReclaimMinIdle:     l.duration("RECLAIM_MIN_IDLE", 90*time.Second),
+			ReplayPollInterval: l.duration("REPLAY_POLL_INTERVAL", 2*time.Second),
 		},
 		Auth: AuthConfig{
 			JWTIssuer:  l.str("JWT_ISSUER", "hookflow"),
@@ -312,6 +323,16 @@ func (c *Config) validateWorker(l *loader) {
 	}
 	if w.StreamMaxLen < 1000 {
 		l.fail("STREAM_MAX_LEN", "must be at least 1000")
+	}
+	if w.ReaperInterval < 100*time.Millisecond || w.ReaperInterval > 10*time.Minute {
+		l.fail("REAPER_INTERVAL", "must be between 100ms and 10m")
+	}
+	// A message idle for less than a lease could still be in progress.
+	if w.ReclaimMinIdle < w.LeaseDuration {
+		l.fail("RECLAIM_MIN_IDLE", "must be at least LEASE_DURATION")
+	}
+	if w.ReplayPollInterval < 100*time.Millisecond || w.ReplayPollInterval > 10*time.Minute {
+		l.fail("REPLAY_POLL_INTERVAL", "must be between 100ms and 10m")
 	}
 }
 

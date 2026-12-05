@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	"github.com/google/uuid"
@@ -107,7 +108,10 @@ func (p *Processor) Process(ctx context.Context, id uuid.UUID) error {
 	}
 
 	outcome := retry.Classify(res.StatusCode, res.Err)
-	decision := retry.Decide(outcome, res.Err, job.Attempt, job.RetrySchedule, p.now())
+	decision := retry.Decide(retry.Input{
+		Outcome: outcome, Err: res.Err, StatusCode: res.StatusCode, Attempt: job.Attempt,
+		Schedule: job.RetrySchedule, RetryAfter: res.RetryAfter, Now: p.now(), Rand: rand.Float64,
+	})
 
 	errText := ""
 	if res.Err != nil {

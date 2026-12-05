@@ -430,8 +430,12 @@ func TestConcurrentWorkersNeverDoubleDeliver(t *testing.T) {
 	if n := e.count(`SELECT count(*) FROM deliveries WHERE attempt_count <> 1`); n != 0 {
 		t.Fatalf("%d deliveries have attempt_count != 1", n)
 	}
-	// The duplicates are consumed after the deliveries finish; wait until all
-	// of them have been rejected by the claim.
+	// Every stream message must end in exactly one claim decision: the first
+	// message per delivery wins the claim, every other copy is rejected. The
+	// relay may publish fewer copies than deliveries (workers can claim a
+	// delivery from a pre-seeded duplicate before the relay reaches it) or more
+	// (re-dispatch), so the exact expectation is
+	//     rejected duplicates = messages in the stream - successful claims.
 	conflicts := func() float64 {
 		var sum float64
 		for _, reg := range regs {
@@ -439,13 +443,31 @@ func TestConcurrentWorkersNeverDoubleDeliver(t *testing.T) {
 		}
 		return sum
 	}
-	want := float64(2 * len(ids))
-	for deadline := time.Now().Add(15 * time.Second); conflicts() < want && time.Now().Before(deadline); {
-		time.Sleep(100 * time.Millisecond)
+	ctx := context.Background()
+	drained := func() (bool, int64) {
+		length, _ := env.redis.XLen(ctx, e.stream).Result()
+		groups, err := env.redis.XInfoGroups(ctx, e.stream).Result()
+		if err != nil || len(groups) != 1 {
+			return false, length
+		}
+		g := groups[0]
+		return g.Lag == 0 && g.Pending == 0 && int64(conflicts()) == length-int64(2*events), length
 	}
-	t.Logf("duplicate stream messages rejected by the atomic claim: %.0f", conflicts())
-	if conflicts() < want {
-		t.Fatalf("expected at least %.0f rejected duplicates, got %.0f", want, conflicts())
+	var length int64
+	ok := false
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if ok, length = drained(); ok {
+			break
+		}
+	}
+	t.Logf("stream messages=%d, successful claims=%d, duplicates rejected by the atomic claim=%.0f",
+		length, 2*events, conflicts())
+	if !ok {
+		groups, _ := env.redis.XInfoGroups(ctx, e.stream).Result()
+		t.Fatalf("stream not fully processed: length=%d conflicts=%.0f groups=%+v", length, conflicts(), groups)
+	}
+	if length < int64(2*len(ids)) {
+		t.Fatalf("stream has %d messages, expected at least the %d pre-seeded duplicates", length, 2*len(ids))
 	}
 	// Re-check after all duplicates were processed: still exactly one request each.
 	if got := len(rc.received()); got != 2*events {

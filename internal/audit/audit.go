@@ -37,6 +37,11 @@ const (
 	ActionEndpointDisabled       = "endpoint.disabled"
 	ActionEndpointDeleted        = "endpoint.deleted"
 	ActionEndpointSecretRotated  = "endpoint.secret_rotated"
+	ActionDeliveryCancelled      = "delivery.cancelled"
+	ActionDeliveryReplayed       = "delivery.replayed"
+	ActionEventReplayed          = "event.replayed"
+	ActionDeadLetterDismissed    = "dead_letter.dismissed"
+	ActionReplayBatchCreated     = "replay_batch.created"
 )
 
 // Entry is one audit record.

@@ -12,6 +12,7 @@ import (
 	"hookflow/internal/apikeys"
 	"hookflow/internal/audit"
 	"hookflow/internal/auth"
+	"hookflow/internal/deadletter"
 	"hookflow/internal/delivery"
 	"hookflow/internal/endpoints"
 	"hookflow/internal/events"
@@ -20,6 +21,7 @@ import (
 	"hookflow/internal/metrics"
 	"hookflow/internal/middleware"
 	"hookflow/internal/organization"
+	"hookflow/internal/replay"
 )
 
 // Deps are the dependencies of the router.
@@ -40,6 +42,8 @@ type V1Handlers struct {
 	Endpoints     *endpoints.Handler
 	Events        *events.Handler
 	Deliveries    *delivery.Handler
+	DeadLetters   *deadletter.Handler
+	Replays       *replay.Handler
 	Audit         *audit.Handler
 }
 
@@ -113,6 +117,17 @@ func mountV1(r chi.Router, h *V1Handlers) {
 		r.With(need(auth.PermDeliveriesRead)).Get("/deliveries", h.Deliveries.List)
 		r.With(need(auth.PermDeliveriesRead)).Get("/deliveries/{id}", h.Deliveries.Get)
 		r.With(need(auth.PermDeliveriesRead)).Get("/deliveries/{id}/attempts", h.Deliveries.Attempts)
+		r.With(need(auth.PermDeliveriesWrite)).Post("/deliveries/{id}/replay", h.Replays.ReplayDelivery)
+		r.With(need(auth.PermDeliveriesWrite)).Post("/deliveries/{id}/cancel", h.Deliveries.Cancel)
+		r.With(need(auth.PermDeliveriesWrite)).Post("/events/{id}/replay", h.Replays.ReplayEvent)
+
+		r.With(need(auth.PermDeliveriesRead)).Get("/dead-letters", h.DeadLetters.List)
+		r.With(need(auth.PermDeliveriesWrite)).Post("/dead-letters/{id}/replay", h.Replays.ReplayDeadLetter)
+		r.With(need(auth.PermDeliveriesWrite)).Post("/dead-letters/{id}/cancel", h.DeadLetters.Dismiss)
+
+		r.With(need(auth.PermDeliveriesWrite)).Post("/replays", h.Replays.CreateBatch)
+		r.With(need(auth.PermDeliveriesRead)).Get("/replays", h.Replays.ListBatches)
+		r.With(need(auth.PermDeliveriesRead)).Get("/replays/{id}", h.Replays.GetBatch)
 
 		r.With(need(auth.PermAuditRead)).Get("/audit-logs", h.Audit.List)
 	})

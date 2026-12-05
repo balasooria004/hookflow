@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
@@ -17,6 +18,7 @@ import (
 	"hookflow/internal/config"
 	"hookflow/internal/delivery"
 	"hookflow/internal/netguard"
+	"hookflow/internal/replay"
 	"hookflow/internal/scheduler"
 	"hookflow/internal/secrets"
 )
@@ -36,6 +38,8 @@ type Deps struct {
 type Engine struct {
 	relay           *scheduler.Relay
 	consumer        *scheduler.Consumer
+	reaper          *scheduler.Reaper
+	replays         *replay.Runner
 	pool            *delivery.Pool
 	logger          *slog.Logger
 	shutdownTimeout time.Duration
@@ -43,6 +47,18 @@ type Engine struct {
 
 // New builds an Engine.
 func New(d Deps) (*Engine, error) {
+	// Defaults for callers that construct WorkerConfig directly (tests)
+	// instead of loading it through config.Load, which validates these.
+	w := &d.Worker
+	if w.ReaperInterval <= 0 {
+		w.ReaperInterval = 15 * time.Second
+	}
+	if w.ReclaimMinIdle <= 0 {
+		w.ReclaimMinIdle = w.LeaseDuration + 30*time.Second
+	}
+	if w.ReplayPollInterval <= 0 {
+		w.ReplayPollInterval = 2 * time.Second
+	}
 	cipher, err := secrets.NewCipher(d.Security.EncryptionKey, 1)
 	if err != nil {
 		return nil, fmt.Errorf("encryption key: %w", err)
@@ -66,26 +82,45 @@ func New(d Deps) (*Engine, error) {
 		BatchSize:       d.Worker.RelayBatchSize,
 		PollInterval:    d.Worker.RelayPollInterval,
 		RedispatchAfter: d.Worker.RedispatchAfter,
-	}, scheduler.NewRelayMetrics(d.Registerer), d.Logger)
-
-	consumer := scheduler.NewConsumer(d.Redis, pool, scheduler.ConsumerConfig{
-		Stream:    d.Worker.StreamName,
-		Group:     d.Worker.StreamGroup,
-		Consumer:  d.Worker.ID,
-		BatchSize: d.Worker.Concurrency,
+	}, scheduler.NewRelayMetrics(d.Registerer), func(ctx context.Context, id uuid.UUID) error {
+		// Redis-down fallback: hand the delivery straight to this process's pool.
+		return pool.Submit(ctx, delivery.Task{DeliveryID: id})
 	}, d.Logger)
 
-	return &Engine{relay: relay, consumer: consumer, pool: pool, logger: d.Logger, shutdownTimeout: d.ShutdownTimeout}, nil
+	consumer := scheduler.NewConsumer(d.Redis, pool, scheduler.ConsumerConfig{
+		Stream:          d.Worker.StreamName,
+		Group:           d.Worker.StreamGroup,
+		Consumer:        d.Worker.ID,
+		BatchSize:       d.Worker.Concurrency,
+		ReclaimInterval: d.Worker.ReaperInterval,
+		ReclaimMinIdle:  d.Worker.ReclaimMinIdle,
+	}, d.Logger)
+
+	return &Engine{
+		relay:           relay,
+		consumer:        consumer,
+		reaper:          scheduler.NewReaper(d.DB, d.Worker.ReaperInterval, d.Registerer, d.Logger),
+		replays:         replay.NewRunner(d.DB, d.Worker.ID, d.Worker.ReplayPollInterval, d.Logger),
+		pool:            pool,
+		logger:          d.Logger,
+		shutdownTimeout: d.ShutdownTimeout,
+	}, nil
 }
 
 // Run starts the pipeline and blocks until ctx is cancelled. Shutdown order:
-// stop the relay and the consumer (no new work), then let in-flight
-// deliveries finish within the shutdown timeout.
+// stop the relay, consumer, reaper and replay runner (no new work), then let
+// in-flight deliveries finish within the shutdown timeout.
+//
+// Deliveries are claimed only by a free worker, so there is never claimed
+// but unstarted work to hand back at shutdown; anything still queued in the
+// stream stays due in PostgreSQL and is picked up by the next worker.
 func (e *Engine) Run(ctx context.Context) error {
 	e.pool.Start()
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return e.relay.Run(gctx) })
 	g.Go(func() error { return e.consumer.Run(gctx) })
+	g.Go(func() error { return e.reaper.Run(gctx) })
+	g.Go(func() error { return e.replays.Run(gctx) })
 	err := g.Wait()
 
 	e.logger.Info("draining in-flight deliveries", "timeout", e.shutdownTimeout)

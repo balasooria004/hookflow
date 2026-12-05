@@ -22,6 +22,11 @@ type ConsumerConfig struct {
 	BatchSize int
 	// Block is how long XREADGROUP waits for new messages.
 	Block time.Duration
+	// ReclaimInterval is how often pending messages of other (dead)
+	// consumers are taken over; ReclaimMinIdle is how long a message must
+	// have been unacknowledged first. Zero disables reclaiming.
+	ReclaimInterval time.Duration
+	ReclaimMinIdle  time.Duration
 }
 
 // Consumer reads delivery IDs from the stream with a consumer group (each
@@ -49,6 +54,11 @@ func NewConsumer(rdb *redis.Client, pool *delivery.Pool, cfg ConsumerConfig, log
 // once it is back (Phase 4 adds a direct PostgreSQL fallback).
 func (c *Consumer) Run(ctx context.Context) error {
 	c.logger.Info("consumer started", "stream", c.cfg.Stream, "group", c.cfg.Group, "consumer", c.cfg.Consumer)
+	if c.cfg.ReclaimInterval > 0 {
+		done := make(chan struct{})
+		go func() { defer close(done); c.reclaimLoop(ctx) }()
+		defer func() { <-done }()
+	}
 	backoff := 200 * time.Millisecond
 	groupReady := false
 	for ctx.Err() == nil {
@@ -100,6 +110,59 @@ func (c *Consumer) Run(ctx context.Context) error {
 	}
 	c.logger.Info("consumer stopped")
 	return nil
+}
+
+// reclaimLoop recovers messages that a consumer read but never acknowledged
+// because it crashed. Such deliveries would also be re-published by the relay
+// after RedispatchAfter; reclaiming keeps the group's pending list from
+// growing and usually recovers them sooner. Taking over a message whose
+// delivery was already handled is harmless: the claim in PostgreSQL rejects it.
+func (c *Consumer) reclaimLoop(ctx context.Context) {
+	t := time.NewTicker(c.cfg.ReclaimInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if n, err := c.ReclaimOnce(ctx); err != nil {
+			if ctx.Err() == nil && !strings.HasPrefix(err.Error(), "NOGROUP") {
+				c.logger.Warn("reclaim pending messages failed", "error", err)
+			}
+		} else if n > 0 {
+			c.logger.Warn("reclaimed messages from dead consumers", "count", n)
+		}
+	}
+}
+
+// ReclaimOnce takes over messages idle for at least ReclaimMinIdle and
+// submits them to the pool. It returns how many were reclaimed.
+func (c *Consumer) ReclaimOnce(ctx context.Context) (int, error) {
+	start, total := "0-0", 0
+	for {
+		msgs, next, err := c.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			Stream:   c.cfg.Stream,
+			Group:    c.cfg.Group,
+			Consumer: c.cfg.Consumer,
+			MinIdle:  c.cfg.ReclaimMinIdle,
+			Start:    start,
+			Count:    100,
+		}).Result()
+		if err != nil {
+			return total, err
+		}
+		for _, m := range msgs {
+			if err := c.submit(ctx, m); err != nil {
+				return total, nil // shutting down
+			}
+			total++
+		}
+		if next == "0-0" || next == "0" || len(msgs) == 0 {
+			return total, nil
+		}
+		start = next
+	}
 }
 
 func (c *Consumer) submit(ctx context.Context, msg redis.XMessage) error {

@@ -45,9 +45,11 @@ type Result struct {
 	ResponseHeaders map[string]string
 	ResponseBody    string
 	RequestHeaders  map[string]string
-	Err             error
-	StartedAt       time.Time
-	Duration        time.Duration
+	// RetryAfter is the parsed Retry-After response header (0 if absent).
+	RetryAfter time.Duration
+	Err        error
+	StartedAt  time.Time
+	Duration   time.Duration
 }
 
 // Sender signs and sends webhook requests.
@@ -111,6 +113,9 @@ func (s *Sender) Send(ctx context.Context, j *Job, secret string) Result {
 	res.StatusCode = resp.StatusCode
 	res.ResponseBody = sanitizeUTF8(stored)
 	res.ResponseHeaders = summarizeHeaders(resp.Header)
+	if d, ok := retry.ParseRetryAfter(resp.Header.Get("Retry-After"), s.now()); ok {
+		res.RetryAfter = d
+	}
 	return res
 }
 

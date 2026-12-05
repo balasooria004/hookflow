@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
 
 	"hookflow/internal/api"
 	"hookflow/internal/config"
@@ -76,6 +77,12 @@ type engineOpts struct {
 	redispatch      time.Duration
 	strictNetwork   bool // production SSRF policy: no loopback
 	registry        *prometheus.Registry
+	// Phase 4 knobs (zero values use fast test defaults).
+	leaseDuration   time.Duration
+	reaperInterval  time.Duration
+	reclaimMinIdle  time.Duration
+	shutdownTimeout time.Duration
+	redis           *redis.Client // defaults to the shared test Redis
 }
 
 // startEngine runs a delivery engine and returns a function that stops it
@@ -97,21 +104,38 @@ func (e *deliveryEnv) startEngine(o engineOpts) (stop func()) {
 	if o.registry == nil {
 		o.registry = prometheus.NewRegistry()
 	}
+	if o.leaseDuration == 0 {
+		o.leaseDuration = o.deliveryTimeout + 20*time.Second
+	}
+	if o.reaperInterval == 0 {
+		o.reaperInterval = 200 * time.Millisecond
+	}
+	if o.reclaimMinIdle == 0 {
+		o.reclaimMinIdle = o.leaseDuration + time.Minute
+	}
+	if o.shutdownTimeout == 0 {
+		o.shutdownTimeout = 10 * time.Second
+	}
+	if o.redis == nil {
+		o.redis = env.redis
+	}
 	sec := config.SecurityConfig{EncryptionKey: testAPIConfig().Security.EncryptionKey, AllowInsecureHTTP: true}
 	if !o.strictNetwork {
 		sec.AllowedDestinationCIDRs = loopback
 	}
 	eng, err := engine.New(engine.Deps{
 		DB:    e.pool,
-		Redis: env.redis,
+		Redis: o.redis,
 		Worker: config.WorkerConfig{
 			ID: o.workerID, Concurrency: o.concurrency, DeliveryTimeout: o.deliveryTimeout,
-			LeaseDuration: o.deliveryTimeout + 20*time.Second, RelayPollInterval: 50 * time.Millisecond,
+			LeaseDuration: o.leaseDuration, RelayPollInterval: 50 * time.Millisecond,
 			RelayBatchSize: 100, RedispatchAfter: o.redispatch,
 			StreamName: e.stream, StreamGroup: "workers", StreamMaxLen: 100000,
+			ReaperInterval: o.reaperInterval, ReclaimMinIdle: o.reclaimMinIdle,
+			ReplayPollInterval: 100 * time.Millisecond,
 		},
 		Security:        sec,
-		ShutdownTimeout: 10 * time.Second,
+		ShutdownTimeout: o.shutdownTimeout,
 		Registerer:      o.registry,
 		Logger:          testLogger(),
 	})
@@ -279,6 +303,7 @@ type receiver struct {
 type receivedRequest struct {
 	Header http.Header
 	Body   []byte
+	At     time.Time
 }
 
 func newReceiver(t *testing.T, respond func(n int, w http.ResponseWriter)) *receiver {
@@ -294,7 +319,7 @@ func newReceiver(t *testing.T, respond func(n int, w http.ResponseWriter)) *rece
 		}
 		body, _ := io.ReadAll(r.Body)
 		rc.mu.Lock()
-		rc.requests = append(rc.requests, receivedRequest{Header: r.Header.Clone(), Body: body})
+		rc.requests = append(rc.requests, receivedRequest{Header: r.Header.Clone(), Body: body, At: time.Now()})
 		idx := len(rc.requests)
 		rc.mu.Unlock()
 		rc.startOnce.Do(func() { close(rc.started) })

@@ -7,11 +7,11 @@ Applications such as the demo e-commerce platform **ShopSphere** send business e
 out to the organization's registered endpoints, signs and delivers it asynchronously, retries failures
 with backoff, moves exhausted deliveries to a dead-letter queue, and supports replay.
 
-> **Status: Phase 3 of 6 complete.** Events are ingested durably and delivered asynchronously
-> by a concurrent worker pool, with HMAC-signed requests, an SSRF-safe client, lease-based claiming,
-> attempt history, basic retries on the organization's schedule, and a dead-letter state (`failed`).
-> **Not yet:** retry jitter and `Retry-After`, dead-letter and replay APIs, the lease reaper for
-> crashed workers, and the Redis-down fallback (Phase 4). See [Roadmap](#roadmap).
+> **Status: Phase 4 of 6 complete.** Durable ingestion, signed asynchronous delivery, retries with
+> jitter and `Retry-After`, a dead-letter queue, replay (single, to an endpoint, by date range), and
+> recovery from worker crashes, Redis data loss and Redis outages all work and are covered by
+> failure-injection tests. **Not yet:** analytics API, rate limits, retention, Grafana and load tests
+> (Phase 5), and the ShopSphere demo (Phase 6). See [Roadmap](#roadmap).
 
 ## Architecture in one paragraph
 
@@ -125,6 +125,33 @@ status, including 3xx (redirects are not followed), fails the delivery immediate
 Deliveries and their full attempt history are available at `GET /api/v1/deliveries`,
 `GET /api/v1/deliveries/{id}` and `GET /api/v1/endpoints/{id}/deliveries`.
 
+## Retries, dead letters and replay
+
+**Retries.** Retry *n* waits the organization's `retry_schedule_seconds[n-1]` (default 5s, 30s, 2m,
+10m, 30m) ±20 % jitter. On 429/503, `Retry-After` can extend the wait (up to 1 h per attempt) but never
+shorten it. The next attempt time is stored in PostgreSQL, so retries survive restarts. After the last
+attempt the delivery becomes `failed`, which is the dead-letter state.
+
+| Action | Endpoint | Notes |
+|---|---|---|
+| List dead letters | `GET /api/v1/dead-letters?endpoint_id=&failure_reason=&event_type=` | each with its latest replay status |
+| Replay a dead letter | `POST /api/v1/dead-letters/{id}/replay` | `202`, new delivery |
+| Dismiss a dead letter | `POST /api/v1/dead-letters/{id}/cancel` | history is kept; status stays `failed` |
+| Replay any finished delivery | `POST /api/v1/deliveries/{id}/replay` | `delivered`, `failed` or `cancelled` |
+| Stop a pending retry | `POST /api/v1/deliveries/{id}/cancel` | not for in-flight deliveries |
+| Send an event to one endpoint | `POST /api/v1/events/{id}/replay` `{"endpoint_id": "…"}` | works even if it was not subscribed |
+| Replay a date range | `POST /api/v1/replays` `{"endpoint_id","from","to","delivery_statuses","event_types"}` | async batch; `GET /api/v1/replays/{id}` shows progress |
+
+A replay is always a **new delivery** with its own attempts; the original is never modified. Each
+original can have only **one active replay**, so concurrent replay requests get `409 replay_in_progress`.
+Replays carry the same `X-HookFlow-Event-Id`, so idempotent receivers ignore events they already
+processed. Details: [ADR 0007](docs/decisions/0007-reliability-replay-and-recovery.md).
+
+**Crash recovery.** A lease reaper recovers deliveries from crashed workers, recording an `abandoned`
+attempt. Stream messages held by dead consumers are reclaimed with `XAUTOCLAIM`. If Redis loses its
+data, deliveries are re-dispatched from PostgreSQL. If Redis is down, the worker dispatches directly to
+its own pool (`hookflow_relay_direct_mode = 1`).
+
 ## Operational endpoints
 
 | Endpoint | Meaning |
@@ -188,6 +215,9 @@ configuration fails fast at startup, with every problem reported at once. Secret
 | `LEASE_DURATION` | `60s` | how long a claimed delivery belongs to a worker (≥ timeout + 10s) |
 | `RELAY_POLL_INTERVAL` / `RELAY_BATCH_SIZE` | `500ms` / `200` | outbox relay pacing |
 | `REDISPATCH_AFTER` | `30s` | re-publish dispatched-but-unclaimed deliveries (lost messages) |
+| `REAPER_INTERVAL` | `15s` | how often expired leases and dead consumers' messages are recovered |
+| `RECLAIM_MIN_IDLE` | `90s` | stream message idle time before another consumer takes it (≥ `LEASE_DURATION`) |
+| `REPLAY_POLL_INTERVAL` | `2s` | how often workers look for replay batches |
 | `STREAM_NAME` / `STREAM_GROUP` / `STREAM_MAX_LEN` | `hookflow:deliveries` / `hookflow-workers` / `100000` | Redis Stream settings |
 
 The worker also requires `ENCRYPTION_KEY`: it decrypts endpoint secrets to sign requests.
@@ -229,6 +259,6 @@ scripts/        developer scripts
 | 1 | Foundation: structure, config, PostgreSQL/Redis, migrations, health, metrics, Docker, CI | ✅ done |
 | 2 | Organizations, auth (JWT + API keys), RBAC, endpoints, event ingestion, idempotency, audit log | ✅ done |
 | 3 | Delivery engine: relay, Redis Streams, leases, worker pool, HMAC signing, SSRF-safe client | ✅ done |
-| 4 | Retries with backoff/jitter, dead-letter queue, replay, crash recovery, graceful worker shutdown | ⏳ next |
-| 5 | Metrics, analytics, rate limits, retention, security hardening, k6 load tests | planned |
+| 4 | Retries with backoff/jitter, dead-letter queue, replay, crash recovery, graceful worker shutdown | ✅ done |
+| 5 | Metrics, analytics, rate limits, retention, security hardening, k6 load tests | ⏳ next |
 | 6 | ShopSphere demo with mock receivers, full API docs, diagrams | planned |

@@ -70,6 +70,8 @@ func TestWorkerConfig(t *testing.T) {
 		"huge batch":                 {"RELAY_BATCH_SIZE": "100000"},
 		"tiny redispatch":            {"REDISPATCH_AFTER": "10ms"},
 		"tiny stream cap":            {"STREAM_MAX_LEN": "10"},
+		"reclaim shorter than lease": {"LEASE_DURATION": "60s", "RECLAIM_MIN_IDLE": "30s"},
+		"reaper too fast":            {"REAPER_INTERVAL": "1ms"},
 		"prod placeholder key":       {"ENVIRONMENT": "production", "ENCRYPTION_KEY": devEncKey},
 	}
 	for name, overrides := range cases {

@@ -36,9 +36,21 @@ type Delivery struct {
 	LastError          *string    `json:"last_error"`
 	FailureReason      *string    `json:"failure_reason"`
 	ReplayOfDeliveryID *uuid.UUID `json:"replay_of_delivery_id"`
+	ReplayBatchID      *uuid.UUID `json:"replay_batch_id"`
+	DismissedAt        *time.Time `json:"dismissed_at"`
 	CompletedAt        *time.Time `json:"completed_at"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
+// ReplaySummary is one replay of a delivery in its replay history.
+type ReplaySummary struct {
+	ID            uuid.UUID  `json:"id"`
+	Status        string     `json:"status"`
+	AttemptCount  int32      `json:"attempt_count"`
+	ReplayBatchID *uuid.UUID `json:"replay_batch_id"`
+	CreatedAt     time.Time  `json:"created_at"`
+	CompletedAt   *time.Time `json:"completed_at"`
 }
 
 // Attempt is the API representation of a delivery attempt.
@@ -58,10 +70,12 @@ type Attempt struct {
 	CompletedAt     time.Time       `json:"completed_at"`
 }
 
-// Detail is a delivery with its attempt history.
+// Detail is a delivery with its attempt and replay history. Replays are
+// those of the original delivery (replays always point at the original).
 type Detail struct {
 	Delivery
-	Attempts []Attempt `json:"attempts"`
+	Attempts []Attempt       `json:"attempts"`
+	Replays  []ReplaySummary `json:"replays"`
 }
 
 // Query serves read-only delivery views for the API.
@@ -79,11 +93,7 @@ type ListFilter struct {
 	EventID    *uuid.UUID
 }
 
-const deliverySelect = `
-	SELECT d.id, d.event_id, e.event_type, d.endpoint_id, d.status, d.attempt_count,
-	       CASE WHEN d.status IN ('pending', 'retry_scheduled') THEN d.next_attempt_at END,
-	       d.last_attempt_at, d.last_status_code, d.last_error, d.failure_reason,
-	       d.replay_of_delivery_id, d.completed_at, d.created_at, d.updated_at
+const deliverySelect = `SELECT ` + DeliveryColumns + `
 	  FROM deliveries d
 	  JOIN events e ON e.organization_id = d.organization_id AND e.id = d.event_id
 	 WHERE d.organization_id = $1`
@@ -92,9 +102,20 @@ func scanDelivery(row pgx.Row) (Delivery, error) {
 	var d Delivery
 	err := row.Scan(&d.ID, &d.EventID, &d.EventType, &d.EndpointID, &d.Status, &d.AttemptCount, &d.NextAttemptAt,
 		&d.LastAttemptAt, &d.LastStatusCode, &d.LastError, &d.FailureReason, &d.ReplayOfDeliveryID,
-		&d.CompletedAt, &d.CreatedAt, &d.UpdatedAt)
+		&d.ReplayBatchID, &d.DismissedAt, &d.CompletedAt, &d.CreatedAt, &d.UpdatedAt)
 	return d, err
 }
+
+// ScanDelivery scans a row produced by DeliverySelect (exported for the
+// dead-letter and replay packages, which build on the same view).
+func ScanDelivery(row pgx.Row) (Delivery, error) { return scanDelivery(row) }
+
+// DeliveryColumns is the select list of the Delivery view; it expects the
+// deliveries table aliased "d" joined to events aliased "e".
+const DeliveryColumns = `d.id, d.event_id, e.event_type, d.endpoint_id, d.status, d.attempt_count,
+	       CASE WHEN d.status IN ('pending', 'retry_scheduled') THEN d.next_attempt_at END,
+	       d.last_attempt_at, d.last_status_code, d.last_error, d.failure_reason,
+	       d.replay_of_delivery_id, d.replay_batch_id, d.dismissed_at, d.completed_at, d.created_at, d.updated_at`
 
 // List returns deliveries newest first.
 func (q *Query) List(ctx context.Context, p auth.Principal, f ListFilter, page pagination.Params) (pagination.Page[Delivery], error) {
@@ -173,7 +194,36 @@ func (q *Query) Get(ctx context.Context, p auth.Principal, id uuid.UUID) (Detail
 	if err != nil {
 		return Detail{}, err
 	}
-	return Detail{Delivery: d, Attempts: attempts}, nil
+	root := d.ID
+	if d.ReplayOfDeliveryID != nil {
+		root = *d.ReplayOfDeliveryID
+	}
+	replays, err := q.replays(ctx, p, root)
+	if err != nil {
+		return Detail{}, err
+	}
+	return Detail{Delivery: d, Attempts: attempts, Replays: replays}, nil
+}
+
+func (q *Query) replays(ctx context.Context, p auth.Principal, rootID uuid.UUID) ([]ReplaySummary, error) {
+	rows, err := q.pool.Query(ctx, `
+		SELECT id, status, attempt_count, replay_batch_id, created_at, completed_at
+		  FROM deliveries
+		 WHERE organization_id = $1 AND replay_of_delivery_id = $2
+		 ORDER BY created_at, id`, p.OrganizationID, rootID)
+	if err != nil {
+		return nil, fmt.Errorf("list replays: %w", err)
+	}
+	defer rows.Close()
+	out := []ReplaySummary{}
+	for rows.Next() {
+		var r ReplaySummary
+		if err := rows.Scan(&r.ID, &r.Status, &r.AttemptCount, &r.ReplayBatchID, &r.CreatedAt, &r.CompletedAt); err != nil {
+			return nil, fmt.Errorf("scan replay: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // Attempts returns the attempt history of a delivery (oldest first).

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: HookFlow API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     Reliable multi-tenant webhook delivery infrastructure.
 
@@ -20,9 +20,10 @@ info:
     **Errors** always use the `Error` envelope. **Lists** use opaque cursor
     pagination: pass `next_cursor` back as `cursor`.
 
-    Scope as of Phase 3: auth, organizations, members, API keys, endpoints, events, deliveries
-    (read-only, with attempt history) and audit logs. The outgoing webhook request is described
-    under `webhooks`. Replay, dead-letter management and analytics arrive in later phases.
+    Scope as of Phase 4: auth, organizations, members, API keys, endpoints, events, deliveries
+    (with attempt and replay history), dead letters, replay (single, event-to-endpoint, date-range
+    batches) and audit logs. The outgoing webhook request is described under `webhooks`.
+    Analytics arrive in Phase 5.
 servers:
   - url: http://localhost:8080
 security:
@@ -34,6 +35,8 @@ tags:
   - name: endpoints
   - name: events
   - name: deliveries
+  - name: dead-letters
+  - name: replays
   - name: audit
   - name: operations
 
@@ -507,16 +510,7 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/Delivery"
-                  - type: object
-                    properties:
-                      attempts: { type: array, items: { $ref: "#/components/schemas/DeliveryAttempt" } }
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DeliveryDetail" } } } }
         "404": { $ref: "#/components/responses/NotFound" }
 
   /api/v1/deliveries/{id}/attempts:
@@ -559,6 +553,177 @@ paths:
                 properties:
                   data: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
                   next_cursor: { type: [string, "null"] }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/deliveries/{id}/replay:
+    post:
+      tags: [replays]
+      summary: Replay a finished delivery
+      operationId: replayDelivery
+      description: |
+        Creates a NEW delivery for the same event and endpoint, linked to the original via
+        `replay_of_delivery_id`; the original and its attempts are not modified. Allowed for
+        `delivered`, `failed` and `cancelled` deliveries. At most one replay of an original can be
+        active at a time (409 `replay_in_progress`). The webhook carries the same event id and
+        `X-HookFlow-Replay-Of`.
+      x-required-permission: deliveries:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "202": { description: Replay scheduled, content: { application/json: { schema: { $ref: "#/components/schemas/DeliveryDetail" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/deliveries/{id}/cancel:
+    post:
+      tags: [deliveries]
+      summary: Stop a pending or scheduled delivery
+      operationId: cancelDelivery
+      description: Only `pending` and `retry_scheduled` deliveries can be cancelled; in-flight (`processing`) deliveries return 409.
+      x-required-permission: deliveries:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Cancelled, content: { application/json: { schema: { $ref: "#/components/schemas/DeliveryDetail" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/events/{id}/replay:
+    post:
+      tags: [replays]
+      summary: Deliver an event to a specific endpoint
+      operationId: replayEventToEndpoint
+      description: Works even if the endpoint was not subscribed (or did not exist) when the event was ingested.
+      x-required-permission: deliveries:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoint_id]
+              properties:
+                endpoint_id: { type: string, format: uuid }
+      responses:
+        "202": { description: Delivery scheduled, content: { application/json: { schema: { $ref: "#/components/schemas/DeliveryDetail" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/dead-letters:
+    get:
+      tags: [dead-letters]
+      summary: List the dead-letter queue
+      operationId: listDeadLetters
+      description: Failed deliveries that have not been dismissed, most recently failed first.
+      x-required-permission: deliveries:read
+      parameters:
+        - { name: endpoint_id, in: query, schema: { type: string, format: uuid } }
+        - { name: failure_reason, in: query, schema: { type: string, example: max_attempts_exceeded } }
+        - { name: event_type, in: query, schema: { type: string } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/DeadLetter" } }
+                  next_cursor: { type: [string, "null"] }
+
+  /api/v1/dead-letters/{id}/replay:
+    post:
+      tags: [dead-letters]
+      summary: Replay a dead letter
+      operationId: replayDeadLetter
+      x-required-permission: deliveries:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "202": { description: Replay scheduled, content: { application/json: { schema: { $ref: "#/components/schemas/DeliveryDetail" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/dead-letters/{id}/cancel:
+    post:
+      tags: [dead-letters]
+      summary: Dismiss a dead letter
+      operationId: dismissDeadLetter
+      description: Removes it from the queue. Status stays `failed` and the history is kept; idempotent.
+      x-required-permission: deliveries:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Dismissed, content: { application/json: { schema: { $ref: "#/components/schemas/DeliveryDetail" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/replays:
+    post:
+      tags: [replays]
+      summary: Replay an endpoint's deliveries in a date range
+      operationId: createReplayBatch
+      description: |
+        Asynchronous. Selects the original deliveries of one endpoint created in [from, to)
+        (at most 31 days, 100 000 deliveries) whose status is in `delivery_statuses`, optionally
+        filtered by event type, and creates a replay for each. Deliveries that already have an
+        active replay are counted as `skipped`.
+      x-required-permission: deliveries:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoint_id, from, to]
+              properties:
+                endpoint_id: { type: string, format: uuid }
+                from: { type: string, format: date-time }
+                to: { type: string, format: date-time }
+                delivery_statuses:
+                  type: array
+                  items: { type: string, enum: [delivered, failed, cancelled] }
+                  default: [failed, cancelled]
+                event_types: { type: array, items: { type: string } }
+      responses:
+        "202": { description: Batch queued, content: { application/json: { schema: { $ref: "#/components/schemas/ReplayBatch" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+    get:
+      tags: [replays]
+      summary: List replay batches
+      operationId: listReplayBatches
+      x-required-permission: deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: OK (newest first)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/ReplayBatch" } }
+                  next_cursor: { type: [string, "null"] }
+
+  /api/v1/replays/{id}:
+    get:
+      tags: [replays]
+      summary: Get a replay batch and its progress
+      operationId: getReplayBatch
+      x-required-permission: deliveries:read
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ReplayBatch" } } } }
         "404": { $ref: "#/components/responses/NotFound" }
 
   /api/v1/audit-logs:
@@ -778,6 +943,8 @@ components:
           type: [string, "null"]
           examples: [max_attempts_exceeded, non_retryable_status, destination_blocked, endpoint_disabled, endpoint_deleted]
         replay_of_delivery_id: { type: [string, "null"], format: uuid }
+        replay_batch_id: { type: [string, "null"], format: uuid }
+        dismissed_at: { type: [string, "null"], format: date-time, description: Set when dismissed from the dead-letter queue }
         completed_at: { type: [string, "null"], format: date-time }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -806,6 +973,54 @@ components:
         created_at: { type: string, format: date-time }
         data: { type: object }
         metadata: { type: object }
+    DeliveryDetail:
+      allOf:
+        - $ref: "#/components/schemas/Delivery"
+        - type: object
+          properties:
+            attempts: { type: array, items: { $ref: "#/components/schemas/DeliveryAttempt" } }
+            replays:
+              type: array
+              description: Replays of the original delivery, oldest first.
+              items:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  status: { $ref: "#/components/schemas/DeliveryStatus" }
+                  attempt_count: { type: integer }
+                  replay_batch_id: { type: [string, "null"], format: uuid }
+                  created_at: { type: string, format: date-time }
+                  completed_at: { type: [string, "null"], format: date-time }
+    DeadLetter:
+      allOf:
+        - $ref: "#/components/schemas/Delivery"
+        - type: object
+          properties:
+            latest_replay:
+              type: [object, "null"]
+              properties:
+                id: { type: string, format: uuid }
+                status: { $ref: "#/components/schemas/DeliveryStatus" }
+                created_at: { type: string, format: date-time }
+    ReplayBatch:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        endpoint_id: { type: string, format: uuid }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        delivery_statuses: { type: array, items: { type: string } }
+        event_types: { type: array, items: { type: string } }
+        status: { type: string, enum: [pending, running, completed, failed] }
+        matched: { type: integer }
+        replays_created: { type: integer }
+        skipped: { type: integer, description: Matched deliveries that already had an active replay }
+        error: { type: [string, "null"] }
+        requested_by_type: { type: string, enum: [user, api_key, system] }
+        requested_by_id: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        completed_at: { type: [string, "null"], format: date-time }
     AuditLog:
       type: object
       properties:

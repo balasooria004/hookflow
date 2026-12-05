@@ -10,11 +10,13 @@ import (
 	"hookflow/internal/audit"
 	"hookflow/internal/auth"
 	"hookflow/internal/config"
+	"hookflow/internal/deadletter"
 	"hookflow/internal/delivery"
 	"hookflow/internal/endpoints"
 	"hookflow/internal/events"
 	"hookflow/internal/netguard"
 	"hookflow/internal/organization"
+	"hookflow/internal/replay"
 	"hookflow/internal/secrets"
 )
 
@@ -38,13 +40,16 @@ func NewV1Handlers(pool *pgxpool.Pool, cfg config.Config, resolver netguard.Reso
 		AllowInsecureHTTP: cfg.Security.AllowInsecureHTTP,
 	}
 
+	deliveries := delivery.NewQuery(pool)
 	return &V1Handlers{
 		Authenticator: auth.NewAuthenticator(pool, tokens, logger),
 		Organizations: organization.NewHandler(organization.NewService(pool, hasher, tokens), logger),
 		APIKeys:       apikeys.NewHandler(apikeys.NewService(pool), logger),
 		Endpoints:     endpoints.NewHandler(endpoints.NewService(pool, cipher, policy, resolver), logger),
 		Events:        events.NewHandler(events.NewService(pool), logger, cfg.Events.MaxPayloadBytes),
-		Deliveries:    delivery.NewHandler(delivery.NewQuery(pool), logger),
+		Deliveries:    delivery.NewHandler(deliveries, logger),
+		DeadLetters:   deadletter.NewHandler(deadletter.NewService(pool, deliveries), logger),
+		Replays:       replay.NewHandler(replay.NewService(pool, deliveries), logger),
 		Audit:         audit.NewHandler(pool, logger),
 	}, nil
 }

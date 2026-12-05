@@ -36,19 +36,34 @@ type RelayConfig struct {
 	RedispatchAfter time.Duration
 }
 
+// LocalDispatch hands a delivery directly to this process's worker pool.
+type LocalDispatch func(ctx context.Context, id uuid.UUID) error
+
 // Relay publishes due deliveries to the Redis stream (transactional outbox relay).
+//
+// Redis-down fallback: if publishing fails and a LocalDispatch is configured,
+// the relay switches to direct mode and hands the deliveries it has just
+// stamped to the local worker pool. Each later pass first pings Redis and
+// returns to stream mode as soon as it answers. Several worker processes in
+// direct mode still never pick the same rows (FOR UPDATE SKIP LOCKED +
+// dispatched_at), so delivery continues, merely without cross-process load
+// balancing through the stream.
 type Relay struct {
 	db      *pgxpool.Pool
 	rdb     *redis.Client
 	cfg     RelayConfig
 	logger  *slog.Logger
 	metrics *RelayMetrics
+	local   LocalDispatch
+	direct  bool // only touched by the Run goroutine
 }
 
 // RelayMetrics instruments the relay.
 type RelayMetrics struct {
-	Dispatched prometheus.Counter
-	Errors     prometheus.Counter
+	Dispatched      prometheus.Counter
+	DispatchedLocal prometheus.Counter
+	Errors          prometheus.Counter
+	DirectMode      prometheus.Gauge
 }
 
 // NewRelayMetrics registers relay metrics on reg.
@@ -58,18 +73,26 @@ func NewRelayMetrics(reg prometheus.Registerer) *RelayMetrics {
 			Namespace: metrics.Namespace, Subsystem: "relay", Name: "dispatched_total",
 			Help: "Deliveries published to the dispatch stream.",
 		}),
+		DispatchedLocal: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metrics.Namespace, Subsystem: "relay", Name: "dispatched_direct_total",
+			Help: "Deliveries handed directly to the local worker pool because Redis was unavailable.",
+		}),
 		Errors: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: metrics.Namespace, Subsystem: "relay", Name: "errors_total",
 			Help: "Relay passes that failed (database or Redis errors).",
 		}),
+		DirectMode: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: metrics.Namespace, Subsystem: "relay", Name: "direct_mode",
+			Help: "1 while the relay bypasses Redis and dispatches to the local pool.",
+		}),
 	}
-	reg.MustRegister(m.Dispatched, m.Errors)
+	reg.MustRegister(m.Dispatched, m.DispatchedLocal, m.Errors, m.DirectMode)
 	return m
 }
 
-// NewRelay returns a Relay.
-func NewRelay(db *pgxpool.Pool, rdb *redis.Client, cfg RelayConfig, m *RelayMetrics, logger *slog.Logger) *Relay {
-	return &Relay{db: db, rdb: rdb, cfg: cfg, metrics: m, logger: logger.With("component", "relay")}
+// NewRelay returns a Relay. local may be nil (no Redis-down fallback).
+func NewRelay(db *pgxpool.Pool, rdb *redis.Client, cfg RelayConfig, m *RelayMetrics, local LocalDispatch, logger *slog.Logger) *Relay {
+	return &Relay{db: db, rdb: rdb, cfg: cfg, metrics: m, local: local, logger: logger.With("component", "relay")}
 }
 
 // Run publishes due deliveries until ctx is cancelled. When a pass fills a
@@ -146,6 +169,17 @@ func (r *Relay) DispatchOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
+	if r.direct {
+		pingCtx, cancel := context.WithTimeout(ctx, time.Second)
+		err := r.rdb.Ping(pingCtx).Err()
+		cancel()
+		if err != nil {
+			return r.dispatchLocal(ctx, ids), nil
+		}
+		r.setDirect(false)
+		r.logger.Info("redis is reachable again; resuming stream dispatch")
+	}
+
 	pipe := r.rdb.Pipeline()
 	for _, id := range ids {
 		pipe.XAdd(ctx, &redis.XAddArgs{
@@ -156,9 +190,39 @@ func (r *Relay) DispatchOnce(ctx context.Context) (int, error) {
 		})
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
+		if r.local != nil && ctx.Err() == nil {
+			r.setDirect(true)
+			r.logger.Warn("redis unavailable; dispatching directly to the local worker pool", "error", err)
+			return r.dispatchLocal(ctx, ids), nil
+		}
 		return len(ids), fmt.Errorf("publish %d deliveries (will be re-dispatched after %s): %w",
 			len(ids), r.cfg.RedispatchAfter, err)
 	}
 	r.metrics.Dispatched.Add(float64(len(ids)))
 	return len(ids), nil
+}
+
+// dispatchLocal submits deliveries to the local pool, blocking while all
+// workers are busy (backpressure). If submission stops (shutdown), the
+// remaining deliveries keep their dispatched_at stamp and are re-dispatched
+// after RedispatchAfter.
+func (r *Relay) dispatchLocal(ctx context.Context, ids []uuid.UUID) int {
+	n := 0
+	for _, id := range ids {
+		if err := r.local(ctx, id); err != nil {
+			break
+		}
+		n++
+	}
+	r.metrics.DispatchedLocal.Add(float64(n))
+	return n
+}
+
+func (r *Relay) setDirect(on bool) {
+	r.direct = on
+	if on {
+		r.metrics.DirectMode.Set(1)
+	} else {
+		r.metrics.DirectMode.Set(0)
+	}
 }
