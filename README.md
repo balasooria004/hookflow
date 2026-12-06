@@ -1,29 +1,77 @@
 # HookFlow
 
-Reliable, multi-tenant webhook delivery infrastructure written in Go.
+[![CI](https://github.com/balasooria004/hookflow/actions/workflows/ci.yml/badge.svg)](https://github.com/balasooria004/hookflow/actions/workflows/ci.yml)
 
-Applications such as the demo e-commerce platform **ShopSphere** send business events
-(`payment.completed`, `order.confirmed`, …) to HookFlow. HookFlow persists each event durably, fans it
-out to the organization's registered endpoints, signs and delivers it asynchronously, retries failures
-with backoff, moves exhausted deliveries to a dead-letter queue, and supports replay.
+**Reliable, multi-tenant webhook delivery infrastructure in Go.** Applications such as the demo
+e-commerce platform **ShopSphere** send business events (`payment.completed`, `order.confirmed`, …) to
+HookFlow. HookFlow stores each event durably, fans it out to every subscribed endpoint, signs and
+delivers it asynchronously, retries failures with backoff, dead-letters what cannot be delivered,
+and lets operators replay it, with full attempt history and analytics.
 
-> **Status: Phase 5 of 6 complete.** Durable ingestion, signed asynchronous delivery, retries,
-> dead letters, replay and crash recovery (failure-injection tested), plus analytics, cross-worker
-> endpoint rate limits, auth throttling, retention, Prometheus/Grafana and measured load tests
-> ([docs/performance.md](docs/performance.md)). **Not yet:** the ShopSphere demo (Phase 6).
-> See [Roadmap](#roadmap).
+## See it in two minutes
 
-## Architecture in one paragraph
+Requires only Docker:
 
-A modular monolith with two processes. `hookflow-api` validates and persists events **together with
-their delivery jobs in one PostgreSQL transaction** (transactional outbox). `hookflow-worker` relays
-due jobs through a Redis Stream to a goroutine worker pool. Workers claim jobs with an atomic,
-lease-based `UPDATE` and record results with a fenced write. **PostgreSQL is the source of truth;
-Redis is only a transport**, so losing Redis delays deliveries but never loses them. Delivery is
-at-least-once.
+```sh
+./scripts/demo.sh          # Windows PowerShell: .\scripts\demo.ps1
+```
 
-Full design: [docs/architecture/implementation-plan.md](docs/architecture/implementation-plan.md) ·
-decisions: [docs/decisions](docs/decisions).
+This builds the stack and four ShopSphere services (payment analytics, inventory, shipping,
+notifications), then narrates a real run:
+
+```
+━━ 3. Failures: every service has a bad moment ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ⚠ Inventory returns HTTP 500 for 5s
+   ⚠ Shipping answers 429 with Retry-After: 3 for 4s
+   ⚠ Payment Analytics drops connections (down) for 5s
+   ⚠ Notifications respond after 1.5s
+   …
+   attempt history: Inventory → order.confirmed
+      #1  retryable_failure  HTTP 500
+      #2  retryable_failure  HTTP 500
+      #3  success            HTTP 200
+━━ 4. Dead letter and replay: Shipping is broken for good ━━━━━━━━━━━━━━━━━━━━━━━━
+   dead-letter queue: shipment.requested for ORD-33F60A after 4 attempts (max_attempts_exceeded)
+   ✓ Shipping is fixed; replaying the dead letter
+   replay 01a24c0c… → delivered in 1 attempt; the original keeps its own failed history
+━━ 5. Idempotency: duplicates never cause double processing ━━━━━━━━━━━━━━━━━━━━━━
+   a network glitch makes it send the same event again → HTTP 200, same event, no new deliveries
+   replayed that delivery to payment-analytics: duplicates ignored 0 → 1 (deduplicated on X-HookFlow-Event-Id)
+```
+
+## Highlights
+
+| | |
+|---|---|
+| **Durable by construction** | The event and its delivery jobs are committed in one PostgreSQL transaction before `202 Accepted` (transactional outbox). PostgreSQL is the queue of record; Redis Streams is only the transport, so losing Redis delays deliveries but never loses them. |
+| **No double processing by workers** | Atomic lease-based claims with fencing tokens; 50 racing claims yield exactly one winner; 3 workers × 900 stream messages for 300 deliveries → each delivered exactly once (integration-tested). |
+| **Failure handling** | Classified retries (5xx, 429, timeouts) with jittered backoff and `Retry-After`; dead-letter queue; replay of single deliveries, events or date ranges; lease reaper for crashed workers; `XAUTOCLAIM`; Redis-down fallback. |
+| **Security** | Tenant isolation enforced in queries *and* by composite foreign keys; HMAC-SHA256 signed webhooks; SSRF protection checked on the dialed IP (DNS-rebinding safe); hashed scoped API keys; AES-GCM encrypted secrets; RBAC; auth throttling. [docs/security.md](docs/security.md) |
+| **Measured performance** | 522 deliveries/s to a single endpoint and 710 ingested events/s on a laptop; zero loss through Redis restarts and worker kills. A load test exposed a hot-row bottleneck, and fixing it raised throughput 2.7×. [docs/performance.md](docs/performance.md) |
+| **Observable** | Analytics API (success rate, p95, backlog) from sharded rollups; Prometheus metrics; provisioned Grafana dashboard; full attempt history per delivery. |
+| **Tested** | 68 integration tests against real PostgreSQL and Redis (testcontainers), including 15 failure-injection scenarios; race detector in CI. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    P["Producer<br/>(ShopSphere)"] -- "POST /events" --> API["hookflow-api"]
+    API -- "1 transaction:<br/>event + deliveries" --> PG[("PostgreSQL<br/>queue of record")]
+    PG -- "outbox relay<br/>(SKIP LOCKED)" --> RS[["Redis Stream"]]
+    RS -- "XREADGROUP" --> W["hookflow-worker<br/>lease · sign · send"]
+    W -- "fenced result<br/>+ attempt" --> PG
+    W -- "signed POST" --> R["Receivers"]
+```
+
+A modular monolith with two stateless, horizontally scalable processes. `hookflow-api` validates
+and persists events **together with their delivery jobs in one transaction**. `hookflow-worker`
+relays due jobs through a Redis Stream to a goroutine pool. Workers claim jobs with an atomic,
+lease-based `UPDATE`, send signed requests through an SSRF-safe client, and record results with a
+write fenced by the lease token. Delivery is **at-least-once**; receivers deduplicate on the event ID.
+
+More: [diagrams](docs/architecture/diagrams.md) (lifecycle, state machine, data model) ·
+[design](docs/architecture/implementation-plan.md) · [decisions (ADRs)](docs/decisions) ·
+[project summary](docs/project-summary.md).
 
 ## Quick start
 
@@ -35,13 +83,10 @@ docker compose up --build -d --wait
 curl http://localhost:8080/health
 curl http://localhost:8080/ready
 curl http://localhost:9091/ready     # worker
-curl http://localhost:8080/metrics
 ```
 
 If ports 5432 or 8080 are already used on your machine, change `POSTGRES_HOST_PORT` /
 `API_HOST_PORT` in `.env` (and the port in `DATABASE_URL` if you run binaries on the host).
-
-Services started by Compose:
 
 | Service | Purpose | Host port |
 |---|---|---|
@@ -50,6 +95,9 @@ Services started by Compose:
 | `migrate` | applies embedded migrations, then exits | — |
 | `api` | REST API | `8080` |
 | `worker` | delivery engine (ops endpoints only) | `9091` |
+
+Optional profiles: `--profile demo` (ShopSphere receivers), `--profile monitoring` (Prometheus
+`:9090`, Grafana `:3000`), `--profile docs` (Swagger UI `:8082`), `--profile loadtest` (fake receiver).
 
 ## Using the API
 
@@ -290,16 +338,27 @@ API and worker refuse readiness if the database schema version differs from the 
 ## Repository layout
 
 ```
-cmd/            api, worker, migrate, healthcheck entrypoints
-internal/       domain: auth, organization, apikeys, endpoints, events, audit
-                platform: config, logging, database, redisx, httpx, middleware, health, metrics,
-                          server, api (router + wiring), netguard (SSRF), secrets (AES-GCM),
-                          eventtype, pagination, patch, apperr, reqctx
-migrations/     SQL migrations (embedded)
-api/            OpenAPI specification
-tests/          integration tests (build tag "integration")
-docs/           architecture plan and ADRs
-scripts/        developer scripts
+cmd/
+  api, worker, migrate, healthcheck   HookFlow processes
+  shopsphere                          ShopSphere CLI: places orders, publishes events
+  demo-receiver                       a ShopSphere downstream service (verifies, deduplicates)
+  demo                                narrated end-to-end demonstration
+  receiver                            fast fake destination for load tests
+internal/
+  domain      auth, organization, apikeys, endpoints, events, delivery, deadletter, replay,
+              analytics, audit, retention
+  engine      engine (wiring), scheduler (relay, consumer, reaper, sampler), retry, ratelimit
+  platform    config, logging, database, redisx, httpx, middleware, health, metrics, server,
+              api (router), netguard (SSRF), secrets (AES-GCM), stats, eventtype, pagination,
+              patch, apperr, reqctx
+  demo        shopsphere, receiver, client
+pkg/webhook/  signature verification for receivers (public)
+migrations/   SQL migrations, embedded in the binaries
+api/          OpenAPI 3.1 specification
+tests/        integration tests (build tag "integration"), k6 load tests
+deployments/  Prometheus and Grafana configuration
+docs/         design, diagrams, ADRs, security, performance, project summary
+scripts/      demo, load test, race tests in Docker
 ```
 
 ## Roadmap
@@ -311,4 +370,4 @@ scripts/        developer scripts
 | 3 | Delivery engine: relay, Redis Streams, leases, worker pool, HMAC signing, SSRF-safe client | ✅ done |
 | 4 | Retries with backoff/jitter, dead-letter queue, replay, crash recovery, graceful worker shutdown | ✅ done |
 | 5 | Metrics, analytics, rate limits, retention, security hardening, k6 load tests | ✅ done |
-| 6 | ShopSphere demo with mock receivers, full API docs, diagrams | ⏳ next |
+| 6 | ShopSphere demo with mock receivers, full API docs, diagrams | ✅ done |

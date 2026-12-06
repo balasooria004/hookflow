@@ -19,6 +19,17 @@ x-hookflow-env: &hookflow-env
   AUTH_RATE_LIMIT_ENABLED: ${AUTH_RATE_LIMIT_ENABLED:-true}
   WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-20}
 
+x-demo-receiver: &demo-receiver
+  image: hookflow:local
+  pull_policy: never
+  profiles: ["demo"]
+  entrypoint: ["/usr/local/bin/hookflow-demo-receiver"]
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/hookflow-healthcheck", "http://localhost:8080/health"]
+    interval: 3s
+    timeout: 3s
+    retries: 10
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -121,6 +132,61 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # --- optional: ShopSphere demo ----------------------------------------------------
+  #   ./scripts/demo.sh   (or .\scripts\demo.ps1)
+  payment-analytics:
+    <<: *demo-receiver
+    environment:
+      RECEIVER_NAME: payment-analytics
+
+  inventory-service:
+    <<: *demo-receiver
+    environment:
+      RECEIVER_NAME: inventory-service
+
+  shipping-provider:
+    <<: *demo-receiver
+    environment:
+      RECEIVER_NAME: shipping-provider
+
+  notification-service:
+    <<: *demo-receiver
+    environment:
+      RECEIVER_NAME: notification-service
+
+  demo:
+    image: hookflow:local
+    pull_policy: never
+    profiles: ["demo"]
+    entrypoint: ["/usr/local/bin/hookflow-demo"]
+    command: ["-api", "http://api:8080/api/v1"]
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      payment-analytics:
+        condition: service_healthy
+      inventory-service:
+        condition: service_healthy
+      shipping-provider:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+    restart: "no"
+
+  # --- optional: API reference ------------------------------------------------------
+  #   docker compose --profile docs up -d swagger-ui  →  http://localhost:8082
+  swagger-ui:
+    image: swaggerapi/swagger-ui:v5.18.2
+    profiles: ["docs"]
+    environment:
+      SWAGGER_JSON: /spec/openapi.yaml
+    volumes:
+      - ./api:/spec:ro
+    ports:
+      - "127.0.0.1:${SWAGGER_HOST_PORT:-8082}:8080"
 
   # --- optional: monitoring --------------------------------------------------------
   #   docker compose --profile monitoring up -d

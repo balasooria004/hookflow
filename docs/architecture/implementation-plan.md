@@ -1,7 +1,8 @@
 # HookFlow — Architecture and Implementation Plan
 
-Status: accepted (Step 1). This document is the reference design for all phases.
-Deviations made during implementation are recorded in `docs/decisions/`.
+Status: accepted (Step 1) and fully implemented (Phases 1–6). This document is the reference design;
+deviations and refinements made during implementation are recorded in `docs/decisions/` (ADRs 0001–0008).
+Diagrams: [diagrams.md](diagrams.md).
 
 ---
 

@@ -21,6 +21,9 @@ COPY --from=build /out/worker /usr/local/bin/hookflow-worker
 COPY --from=build /out/migrate /usr/local/bin/hookflow-migrate
 COPY --from=build /out/healthcheck /usr/local/bin/hookflow-healthcheck
 COPY --from=build /out/receiver /usr/local/bin/hookflow-receiver
+COPY --from=build /out/demo-receiver /usr/local/bin/hookflow-demo-receiver
+COPY --from=build /out/shopsphere /usr/local/bin/hookflow-shopsphere
+COPY --from=build /out/demo /usr/local/bin/hookflow-demo
 USER nonroot:nonroot
 EXPOSE 8080 9091
 ENTRYPOINT ["/usr/local/bin/hookflow-api"]
