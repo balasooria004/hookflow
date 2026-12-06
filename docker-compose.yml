@@ -14,6 +14,10 @@ x-hookflow-env: &hookflow-env
   ALLOW_INSECURE_HTTP: ${ALLOW_INSECURE_HTTP:-false}
   SSRF_ALLOWED_CIDRS: ${SSRF_ALLOWED_CIDRS:-}
   BCRYPT_COST: ${BCRYPT_COST:-12}
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+  TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+  AUTH_RATE_LIMIT_ENABLED: ${AUTH_RATE_LIMIT_ENABLED:-true}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-20}
 
 services:
   postgres:
@@ -102,6 +106,51 @@ services:
       retries: 10
     stop_grace_period: 35s
     restart: unless-stopped
+
+  # --- optional: fake webhook destinations (load tests, demo) ------------------
+  #   docker compose --profile loadtest up -d receiver
+  receiver:
+    image: hookflow:local
+    pull_policy: never
+    profiles: ["loadtest", "demo"]
+    entrypoint: ["/usr/local/bin/hookflow-receiver"]
+    ports:
+      - "127.0.0.1:${RECEIVER_HOST_PORT:-19999}:9999"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/hookflow-healthcheck", "http://localhost:9999/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # --- optional: monitoring --------------------------------------------------------
+  #   docker compose --profile monitoring up -d
+  #   Grafana: http://localhost:3000 (anonymous viewer; admin/admin to edit)
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    profiles: ["monitoring"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./deployments/docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    profiles: ["monitoring"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/hookflow.json
+    volumes:
+      - ./deployments/docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deployments/docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
 
 volumes:
   postgres-data:

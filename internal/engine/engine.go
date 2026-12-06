@@ -18,7 +18,9 @@ import (
 	"hookflow/internal/config"
 	"hookflow/internal/delivery"
 	"hookflow/internal/netguard"
+	"hookflow/internal/ratelimit"
 	"hookflow/internal/replay"
+	"hookflow/internal/retention"
 	"hookflow/internal/scheduler"
 	"hookflow/internal/secrets"
 )
@@ -40,6 +42,8 @@ type Engine struct {
 	consumer        *scheduler.Consumer
 	reaper          *scheduler.Reaper
 	replays         *replay.Runner
+	sampler         *scheduler.QueueSampler
+	retention       *retention.Runner
 	pool            *delivery.Pool
 	logger          *slog.Logger
 	shutdownTimeout time.Duration
@@ -59,6 +63,18 @@ func New(d Deps) (*Engine, error) {
 	if w.ReplayPollInterval <= 0 {
 		w.ReplayPollInterval = 2 * time.Second
 	}
+	if w.RetentionInterval <= 0 {
+		w.RetentionInterval = time.Hour
+	}
+	if w.AuditRetentionDays <= 0 {
+		w.AuditRetentionDays = 365
+	}
+	if w.StatsRetentionDays <= 0 {
+		w.StatsRetentionDays = 400
+	}
+	if w.QueueSampleInterval <= 0 {
+		w.QueueSampleInterval = 15 * time.Second
+	}
 	cipher, err := secrets.NewCipher(d.Security.EncryptionKey, 1)
 	if err != nil {
 		return nil, fmt.Errorf("encryption key: %w", err)
@@ -72,7 +88,11 @@ func New(d Deps) (*Engine, error) {
 	dm := delivery.NewMetrics(d.Registerer)
 	proc := delivery.NewProcessor(
 		delivery.NewStore(d.DB), delivery.NewSender(client), cipher, delivery.NewLimiter(), dm, d.Logger,
-		delivery.ProcessorConfig{WorkerID: d.Worker.ID, LeaseDuration: d.Worker.LeaseDuration},
+		delivery.ProcessorConfig{
+			WorkerID:      d.Worker.ID,
+			LeaseDuration: d.Worker.LeaseDuration,
+			RateLimiter:   ratelimit.NewTokenBucket(d.Redis, "hookflow:ratelimit:"),
+		},
 	)
 	pool := delivery.NewPool(d.Worker.Concurrency, proc.Process, dm, d.Logger)
 
@@ -97,10 +117,16 @@ func New(d Deps) (*Engine, error) {
 	}, d.Logger)
 
 	return &Engine{
-		relay:           relay,
-		consumer:        consumer,
-		reaper:          scheduler.NewReaper(d.DB, d.Worker.ReaperInterval, d.Registerer, d.Logger),
-		replays:         replay.NewRunner(d.DB, d.Worker.ID, d.Worker.ReplayPollInterval, d.Logger),
+		relay:    relay,
+		consumer: consumer,
+		reaper:   scheduler.NewReaper(d.DB, d.Worker.ReaperInterval, d.Registerer, d.Logger),
+		replays:  replay.NewRunner(d.DB, d.Worker.ID, d.Worker.ReplayPollInterval, d.Logger),
+		sampler:  scheduler.NewQueueSampler(d.DB, d.Worker.QueueSampleInterval, d.Registerer, d.Logger),
+		retention: retention.NewRunner(d.DB, retention.Config{
+			Interval:           d.Worker.RetentionInterval,
+			AuditRetentionDays: d.Worker.AuditRetentionDays,
+			StatsRetentionDays: d.Worker.StatsRetentionDays,
+		}, d.Registerer, d.Logger),
 		pool:            pool,
 		logger:          d.Logger,
 		shutdownTimeout: d.ShutdownTimeout,
@@ -121,6 +147,8 @@ func (e *Engine) Run(ctx context.Context) error {
 	g.Go(func() error { return e.consumer.Run(gctx) })
 	g.Go(func() error { return e.reaper.Run(gctx) })
 	g.Go(func() error { return e.replays.Run(gctx) })
+	g.Go(func() error { return e.sampler.Run(gctx) })
+	g.Go(func() error { return e.retention.Run(gctx) })
 	err := g.Wait()
 
 	e.logger.Info("draining in-flight deliveries", "timeout", e.shutdownTimeout)

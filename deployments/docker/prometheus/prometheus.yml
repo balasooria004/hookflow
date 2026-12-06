@@ -1,0 +1,18 @@
+# Prometheus scrape configuration for the local stack.
+#
+# Local development leaves METRICS_TOKEN unset, so /metrics is open. With a
+# token (required in production), add to each job:
+#   authorization:
+#     type: Bearer
+#     credentials_file: /etc/prometheus/metrics_token
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: hookflow-api
+    static_configs:
+      - targets: ["api:8080"]
+  - job_name: hookflow-worker
+    static_configs:
+      - targets: ["worker:9091"]

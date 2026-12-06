@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 	"unicode"
@@ -153,6 +154,16 @@ func (s *Service) Ingest(ctx context.Context, p auth.Principal, in IngestInput) 
 			p.OrganizationID, ev.ID, eventtype.MatchingPatterns(evType))
 		if err != nil {
 			return fmt.Errorf("fan out deliveries: %w", err)
+		}
+		// Analytics counter, last in the transaction so its row lock is held
+		// as briefly as possible; a random shard spreads concurrent ingestion
+		// for one organization over 16 rows (see migration 000007).
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO event_stats_hourly AS s (organization_id, bucket_start, shard, events)
+			VALUES ($1, date_trunc('hour', now()), $2, 1)
+			ON CONFLICT (organization_id, bucket_start, shard) DO UPDATE SET events = s.events + 1`,
+			p.OrganizationID, rand.IntN(16)); err != nil {
+			return fmt.Errorf("record event stats: %w", err)
 		}
 		res = IngestResult{Event: ev, DeliveriesScheduled: int(tag.RowsAffected()), Created: true}
 		return nil

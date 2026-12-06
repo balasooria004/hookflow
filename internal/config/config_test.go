@@ -72,6 +72,8 @@ func TestWorkerConfig(t *testing.T) {
 		"tiny stream cap":            {"STREAM_MAX_LEN": "10"},
 		"reclaim shorter than lease": {"LEASE_DURATION": "60s", "RECLAIM_MIN_IDLE": "30s"},
 		"reaper too fast":            {"REAPER_INTERVAL": "1ms"},
+		"prod without metrics token": {"ENVIRONMENT": "production"},
+		"zero audit retention":       {"AUDIT_RETENTION_DAYS": "0"},
 		"prod placeholder key":       {"ENVIRONMENT": "production", "ENCRYPTION_KEY": devEncKey},
 	}
 	for name, overrides := range cases {
@@ -111,17 +113,20 @@ func TestAPIConfig(t *testing.T) {
 
 func TestAPIConfigRejectsWeakValues(t *testing.T) {
 	cases := map[string]map[string]string{
-		"short jwt secret":   {"JWT_SECRET": "short"},
-		"key not base64":     {"ENCRYPTION_KEY": "not base64!"},
-		"key wrong length":   {"ENCRYPTION_KEY": "c2hvcnQ="},
-		"bad cidr":           {"SSRF_ALLOWED_CIDRS": "10.0.0.0/33"},
-		"bad bool":           {"ALLOW_INSECURE_HTTP": "maybe"},
-		"ttl too long":       {"JWT_TTL": "48h"},
-		"payload limit tiny": {"MAX_EVENT_PAYLOAD_BYTES": "10"},
-		"prod placeholder":   {"ENVIRONMENT": "production", "ENCRYPTION_KEY": devEncKey},
-		"prod dev jwt":       {"ENVIRONMENT": "production", "JWT_SECRET": "dev-only-change-me-0123456789abcdef"},
-		"prod insecure http": {"ENVIRONMENT": "production", "ALLOW_INSECURE_HTTP": "true"},
-		"prod weak bcrypt":   {"ENVIRONMENT": "production", "BCRYPT_COST": "6"},
+		"short jwt secret":    {"JWT_SECRET": "short"},
+		"key not base64":      {"ENCRYPTION_KEY": "not base64!"},
+		"key wrong length":    {"ENCRYPTION_KEY": "c2hvcnQ="},
+		"bad cidr":            {"SSRF_ALLOWED_CIDRS": "10.0.0.0/33"},
+		"bad bool":            {"ALLOW_INSECURE_HTTP": "maybe"},
+		"ttl too long":        {"JWT_TTL": "48h"},
+		"payload limit tiny":  {"MAX_EVENT_PAYLOAD_BYTES": "10"},
+		"prod placeholder":    {"ENVIRONMENT": "production", "ENCRYPTION_KEY": devEncKey},
+		"prod dev jwt":        {"ENVIRONMENT": "production", "JWT_SECRET": "dev-only-change-me-0123456789abcdef"},
+		"prod insecure http":  {"ENVIRONMENT": "production", "ALLOW_INSECURE_HTTP": "true"},
+		"prod weak bcrypt":    {"ENVIRONMENT": "production", "BCRYPT_COST": "6"},
+		"short metrics token": {"METRICS_TOKEN": "short"},
+		"bad proxy cidr":      {"TRUSTED_PROXY_CIDRS": "10.0.0.0/99"},
+		"zero login limit":    {"LOGIN_RATE_LIMIT": "0"},
 	}
 	for name, overrides := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -161,6 +166,7 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadOverrides(t *testing.T) {
 	env := requiredEnv()
 	env["ENVIRONMENT"] = "production"
+	env["METRICS_TOKEN"] = "a-metrics-token-of-sufficient-length"
 	env["LOG_LEVEL"] = "debug"
 	env["LOG_FORMAT"] = "text"
 	env["HTTP_ADDR"] = ":9000"

@@ -5,9 +5,12 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"hookflow/internal/apperr"
 	"hookflow/internal/auth"
 	"hookflow/internal/httpx"
+	"hookflow/internal/metrics"
 )
 
 // Handler exposes the event service over HTTP.
@@ -15,11 +18,17 @@ type Handler struct {
 	svc             *Service
 	logger          *slog.Logger
 	maxPayloadBytes int64
+	ingested        *prometheus.CounterVec
 }
 
 // NewHandler returns a Handler. maxPayloadBytes bounds the request body.
-func NewHandler(svc *Service, logger *slog.Logger, maxPayloadBytes int64) *Handler {
-	return &Handler{svc: svc, logger: logger, maxPayloadBytes: maxPayloadBytes}
+func NewHandler(svc *Service, logger *slog.Logger, maxPayloadBytes int64, reg prometheus.Registerer) *Handler {
+	ingested := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metrics.Namespace, Subsystem: "events", Name: "ingested_total",
+		Help: "Event ingestion requests by result (created, duplicate, rejected).",
+	}, []string{"result"})
+	reg.MustRegister(ingested)
+	return &Handler{svc: svc, logger: logger, maxPayloadBytes: maxPayloadBytes, ingested: ingested}
 }
 
 // Ingest handles POST /api/v1/events.
@@ -30,16 +39,21 @@ func NewHandler(svc *Service, logger *slog.Logger, maxPayloadBytes int64) *Handl
 func (h *Handler) Ingest(w http.ResponseWriter, r *http.Request) {
 	var in IngestInput
 	if err := httpx.DecodeJSON(w, r, &in, h.maxPayloadBytes); err != nil {
+		h.ingested.WithLabelValues("rejected").Inc()
 		httpx.WriteDecodeError(w, r, err)
 		return
 	}
 	res, err := h.svc.Ingest(r.Context(), auth.MustPrincipal(r.Context()), in)
 	if err != nil {
+		h.ingested.WithLabelValues("rejected").Inc()
 		httpx.WriteServiceError(w, r, h.logger, err)
 		return
 	}
 	status := http.StatusAccepted
-	if !res.Created {
+	if res.Created {
+		h.ingested.WithLabelValues("created").Inc()
+	} else {
+		h.ingested.WithLabelValues("duplicate").Inc()
 		status = http.StatusOK
 		w.Header().Set("Idempotent-Replayed", "true")
 	}

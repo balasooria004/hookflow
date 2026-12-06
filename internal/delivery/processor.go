@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"hookflow/internal/ratelimit"
 	"hookflow/internal/retry"
 	"hookflow/internal/secrets"
 )
@@ -30,6 +31,7 @@ type Processor struct {
 	sender        *Sender
 	cipher        *secrets.Cipher
 	limiter       *Limiter
+	rateLimiter   RateLimiter
 	metrics       *Metrics
 	logger        *slog.Logger
 	workerID      string
@@ -38,12 +40,20 @@ type Processor struct {
 	now           func() time.Time
 }
 
+// RateLimiter enforces per-endpoint delivery rates across worker processes
+// (implemented by ratelimit.TokenBucket).
+type RateLimiter interface {
+	Allow(ctx context.Context, key string, ratePerSecond int) ratelimit.Decision
+}
+
 // ProcessorConfig configures a Processor.
 type ProcessorConfig struct {
 	WorkerID      string
 	LeaseDuration time.Duration
 	// DeferDelay is how long a delivery waits when its endpoint is at capacity.
 	DeferDelay time.Duration
+	// RateLimiter enforces endpoint rate limits; nil disables them.
+	RateLimiter RateLimiter
 }
 
 // NewProcessor returns a Processor.
@@ -53,7 +63,7 @@ func NewProcessor(store *Store, sender *Sender, cipher *secrets.Cipher, limiter 
 		cfg.DeferDelay = time.Second
 	}
 	return &Processor{
-		store: store, sender: sender, cipher: cipher, limiter: limiter, metrics: m, logger: logger,
+		store: store, sender: sender, cipher: cipher, limiter: limiter, rateLimiter: cfg.RateLimiter, metrics: m, logger: logger,
 		workerID: cfg.WorkerID, leaseDuration: cfg.LeaseDuration, deferDelay: cfg.DeferDelay, now: time.Now,
 	}
 }
@@ -94,6 +104,21 @@ func (p *Processor) Process(ctx context.Context, id uuid.UUID) error {
 		return p.ignoreLeaseLost(log, p.store.Defer(recordCtx, job, p.deferDelay))
 	}
 	defer p.limiter.Release(job.EndpointID)
+
+	if job.RateLimitPerSecond != nil && p.rateLimiter != nil {
+		d := p.rateLimiter.Allow(ctx, "endpoint:"+job.EndpointID.String(), *job.RateLimitPerSecond)
+		if d.Degraded {
+			p.metrics.RateLimitLocal.Inc()
+		}
+		if !d.Allowed {
+			// Postpone without consuming an attempt. The extra random delay
+			// spreads a backlog of rate-limited deliveries over time instead
+			// of having them all come back at the same instant.
+			p.metrics.RateLimited.Inc()
+			delay := d.RetryAfter + time.Duration(rand.Int64N(int64(min(max(d.RetryAfter, 100*time.Millisecond), time.Second))))
+			return p.ignoreLeaseLost(log, p.store.Defer(recordCtx, job, delay))
+		}
+	}
 
 	var res Result
 	secret, err := p.cipher.Decrypt(job.SecretCiphertext, job.SecretKeyVersion, job.EndpointID[:])

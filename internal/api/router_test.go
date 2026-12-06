@@ -75,6 +75,28 @@ func TestNotFoundAndMethodNotAllowedUseErrorEnvelope(t *testing.T) {
 	}
 }
 
+func TestMetricsTokenProtectsMetrics(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := metrics.NewRegistry()
+	h := NewRouter(Deps{
+		Logger: logger, Health: health.NewHandler(logger, time.Second), Registry: reg,
+		HTTPMetrics: metrics.NewHTTPMetrics(reg), MetricsToken: "metrics-token-0123456789",
+	})
+	if w := do(h, http.MethodGet, "/metrics"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /metrics without token = %d", w.Code)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	r.Header.Set("Authorization", "Bearer metrics-token-0123456789")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /metrics with token = %d", w.Code)
+	}
+	if w := do(h, http.MethodGet, "/health"); w.Code != http.StatusOK {
+		t.Fatal("health must stay public")
+	}
+}
+
 func TestMetricsUseRoutePatternLabels(t *testing.T) {
 	h := newTestRouter(t)
 	do(h, http.MethodGet, "/health")

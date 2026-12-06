@@ -3,7 +3,10 @@
 // *Error is treated as an internal error and never shown to clients.
 package apperr
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Kind classifies an error for the transport layer.
 type Kind int
@@ -14,6 +17,7 @@ const (
 	KindConflict                        // 409
 	KindUnauthenticated                 // 401
 	KindForbidden                       // 403
+	KindRateLimited                     // 429
 )
 
 // FieldError describes a problem with one input field.
@@ -28,6 +32,8 @@ type Error struct {
 	Code    string
 	Message string
 	Fields  []FieldError
+	// RetryAfter is sent as the Retry-After header for KindRateLimited.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string {
@@ -61,6 +67,11 @@ func Unauthenticated(message string) *Error {
 // Forbidden reports an authenticated caller lacking permission.
 func Forbidden(message string) *Error {
 	return &Error{Kind: KindForbidden, Code: "forbidden", Message: message}
+}
+
+// RateLimited reports too many requests; retryAfter tells the client when to retry.
+func RateLimited(message string, retryAfter time.Duration) *Error {
+	return &Error{Kind: KindRateLimited, Code: "rate_limited", Message: message, RetryAfter: retryAfter}
 }
 
 // Fields accumulates validation problems so all of them are reported at once.

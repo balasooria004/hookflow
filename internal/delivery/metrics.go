@@ -14,6 +14,8 @@ type Metrics struct {
 	ClaimConflicts prometheus.Counter
 	LeaseLost      prometheus.Counter
 	Deferred       prometheus.Counter
+	RateLimited    prometheus.Counter
+	RateLimitLocal prometheus.Counter
 	InFlight       prometheus.Gauge
 	PoolSize       prometheus.Gauge
 }
@@ -47,6 +49,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Namespace: ns, Subsystem: sub, Name: "deferred_total",
 			Help: "Deliveries handed back because the endpoint was at its concurrency limit.",
 		}),
+		RateLimited: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: ns, Subsystem: sub, Name: "rate_limited_total",
+			Help: "Deliveries postponed by their endpoint's rate limit (no attempt consumed).",
+		}),
+		RateLimitLocal: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: ns, Subsystem: sub, Name: "rate_limit_fallback_total",
+			Help: "Rate-limit checks decided by the in-process fallback because Redis was unavailable.",
+		}),
 		InFlight: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: ns, Subsystem: sub, Name: "workers_busy",
 			Help: "Worker goroutines currently processing a delivery.",
@@ -56,6 +66,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Configured worker pool size.",
 		}),
 	}
-	reg.MustRegister(m.Attempts, m.Duration, m.Transitions, m.ClaimConflicts, m.LeaseLost, m.Deferred, m.InFlight, m.PoolSize)
+	reg.MustRegister(m.Attempts, m.Duration, m.Transitions, m.ClaimConflicts, m.LeaseLost, m.Deferred,
+		m.RateLimited, m.RateLimitLocal, m.InFlight, m.PoolSize)
 	return m
 }

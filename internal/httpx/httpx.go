@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -85,8 +87,20 @@ func WriteServiceError(w http.ResponseWriter, r *http.Request, logger *slog.Logg
 		status = http.StatusUnauthorized
 	case apperr.KindForbidden:
 		status = http.StatusForbidden
+	case apperr.KindRateLimited:
+		SetRetryAfter(w, ae.RetryAfter)
+		status = http.StatusTooManyRequests
 	}
 	WriteError(w, r, status, ae.Code, ae.Message, ae.Fields...)
+}
+
+// SetRetryAfter writes a Retry-After header in whole seconds (at least 1).
+func SetRetryAfter(w http.ResponseWriter, d time.Duration) {
+	secs := int64(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
 }
 
 // ParsePage reads ?limit= and ?cursor= query parameters.

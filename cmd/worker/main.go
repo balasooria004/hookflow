@@ -24,6 +24,7 @@ import (
 	"hookflow/internal/health"
 	"hookflow/internal/logging"
 	"hookflow/internal/metrics"
+	"hookflow/internal/middleware"
 	"hookflow/internal/redisx"
 	"hookflow/internal/server"
 )
@@ -92,7 +93,7 @@ func run() error {
 	ops := chi.NewRouter()
 	ops.Get("/health", healthHandler.Live)
 	ops.Get("/ready", healthHandler.Ready)
-	ops.Method(http.MethodGet, "/metrics", metrics.Handler(reg))
+	ops.With(middleware.BearerToken(cfg.Security.MetricsToken)).Method(http.MethodGet, "/metrics", metrics.Handler(reg))
 	srv := server.New(cfg.Worker.OpsAddr, cfg.HTTP, ops, logger)
 
 	if len(cfg.Security.AllowedDestinationCIDRs) > 0 || cfg.Security.AllowInsecureHTTP {

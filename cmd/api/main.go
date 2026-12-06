@@ -66,7 +66,7 @@ func run() error {
 		health.Check{Name: "redis", Critical: false, Run: redisx.Ping(rdb)},
 	)
 
-	v1, err := api.NewV1Handlers(pool, cfg, net.DefaultResolver, logger)
+	v1, err := api.NewV1Handlers(pool, rdb, cfg, net.DefaultResolver, logger, reg)
 	if err != nil {
 		return err
 	}
@@ -77,11 +77,13 @@ func run() error {
 	}
 
 	router := api.NewRouter(api.Deps{
-		Logger:      logger,
-		Health:      healthHandler,
-		Registry:    reg,
-		HTTPMetrics: metrics.NewHTTPMetrics(reg),
-		V1:          v1,
+		Logger:         logger,
+		Health:         healthHandler,
+		Registry:       reg,
+		HTTPMetrics:    metrics.NewHTTPMetrics(reg),
+		TrustedProxies: cfg.Security.TrustedProxyCIDRs,
+		MetricsToken:   cfg.Security.MetricsToken,
+		V1:             v1,
 	})
 
 	srv := server.New(cfg.HTTP.Addr, cfg.HTTP, router, logger)

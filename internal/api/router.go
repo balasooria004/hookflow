@@ -5,10 +5,12 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"net/netip"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"hookflow/internal/analytics"
 	"hookflow/internal/apikeys"
 	"hookflow/internal/audit"
 	"hookflow/internal/auth"
@@ -30,6 +32,10 @@ type Deps struct {
 	Health      *health.Handler
 	Registry    *prometheus.Registry
 	HTTPMetrics *metrics.HTTPMetrics
+	// TrustedProxies are load balancers whose X-Forwarded-For is honored.
+	TrustedProxies []netip.Prefix
+	// MetricsToken, if set, protects /metrics with a bearer token.
+	MetricsToken string
 	// V1 is nil in tests that only exercise operational endpoints.
 	V1 *V1Handlers
 }
@@ -44,7 +50,12 @@ type V1Handlers struct {
 	Deliveries    *delivery.Handler
 	DeadLetters   *deadletter.Handler
 	Replays       *replay.Handler
+	Analytics     *analytics.Handler
 	Audit         *audit.Handler
+	// LoginLimit and RegisterLimit throttle the public auth endpoints
+	// (nil: no limit).
+	LoginLimit    func(http.Handler) http.Handler
+	RegisterLimit func(http.Handler) http.Handler
 }
 
 // NewRouter returns the root HTTP handler.
@@ -56,7 +67,8 @@ func NewRouter(d Deps) http.Handler {
 	r := chi.NewRouter()
 	r.Use(
 		middleware.RequestID,
-		middleware.ClientIP,
+		middleware.ClientIPFrom(d.TrustedProxies),
+		middleware.SecurityHeaders,
 		middleware.AccessLog(d.Logger),
 		d.HTTPMetrics.Middleware,
 		middleware.Recoverer(d.Logger),
@@ -71,7 +83,7 @@ func NewRouter(d Deps) http.Handler {
 
 	r.Get("/health", d.Health.Live)
 	r.Get("/ready", d.Health.Ready)
-	r.Method(http.MethodGet, "/metrics", metrics.Handler(d.Registry))
+	r.With(middleware.BearerToken(d.MetricsToken)).Method(http.MethodGet, "/metrics", metrics.Handler(d.Registry))
 
 	if d.V1 != nil {
 		r.Route("/api/v1", func(r chi.Router) { mountV1(r, d.V1) })
@@ -82,9 +94,9 @@ func NewRouter(d Deps) http.Handler {
 // mountV1 declares every v1 route together with the permission it requires,
 // so the authorization model can be reviewed in one place.
 func mountV1(r chi.Router, h *V1Handlers) {
-	// Public.
-	r.Post("/auth/register", h.Organizations.Register)
-	r.Post("/auth/login", h.Organizations.Login)
+	// Public (rate limited per client IP).
+	r.With(orPass(h.RegisterLimit)).Post("/auth/register", h.Organizations.Register)
+	r.With(orPass(h.LoginLimit)).Post("/auth/login", h.Organizations.Login)
 
 	// Authenticated (JWT or API key).
 	r.Group(func(r chi.Router) {
@@ -129,6 +141,16 @@ func mountV1(r chi.Router, h *V1Handlers) {
 		r.With(need(auth.PermDeliveriesRead)).Get("/replays", h.Replays.ListBatches)
 		r.With(need(auth.PermDeliveriesRead)).Get("/replays/{id}", h.Replays.GetBatch)
 
+		r.With(need(auth.PermDeliveriesRead)).Get("/analytics/overview", h.Analytics.Overview)
+		r.With(need(auth.PermDeliveriesRead)).Get("/analytics/endpoints", h.Analytics.Endpoints)
+
 		r.With(need(auth.PermAuditRead)).Get("/audit-logs", h.Audit.List)
 	})
+}
+
+func orPass(mw func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	if mw == nil {
+		return func(next http.Handler) http.Handler { return next }
+	}
+	return mw
 }

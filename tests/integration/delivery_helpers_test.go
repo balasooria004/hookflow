@@ -58,11 +58,11 @@ func newDeliveryEnv(t *testing.T) *deliveryEnv {
 	cfg.Security.AllowInsecureHTTP = true
 	cfg.Security.AllowedDestinationCIDRs = loopback
 	logger := testLogger()
-	v1, err := api.NewV1Handlers(pool, cfg, testResolver{}, logger)
+	reg := metrics.NewRegistry()
+	v1, err := api.NewV1Handlers(pool, env.redis, cfg, testResolver{}, logger, reg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg := metrics.NewRegistry()
 	router := api.NewRouter(api.Deps{
 		Logger: logger, Health: health.NewHandler(logger, time.Second),
 		Registry: reg, HTTPMetrics: metrics.NewHTTPMetrics(reg), V1: v1,

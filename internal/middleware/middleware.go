@@ -3,7 +3,6 @@ package middleware
 
 import (
 	"log/slog"
-	"net"
 	"net/http"
 	"regexp"
 	"runtime/debug"
@@ -13,7 +12,6 @@ import (
 	"github.com/google/uuid"
 
 	"hookflow/internal/httpx"
-	"hookflow/internal/reqctx"
 )
 
 // RequestIDHeader carries the request ID in requests and responses.
@@ -32,19 +30,6 @@ func RequestID(next http.Handler) http.Handler {
 		}
 		w.Header().Set(RequestIDHeader, id)
 		next.ServeHTTP(w, r.WithContext(httpx.WithRequestID(r.Context(), id)))
-	})
-}
-
-// ClientIP records the TCP peer address in the request context (used by the
-// audit log). X-Forwarded-For is deliberately not trusted: it is
-// client-controlled unless a trusted proxy is configured, which v1 does not do.
-func ClientIP(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			host = r.RemoteAddr
-		}
-		next.ServeHTTP(w, r.WithContext(reqctx.WithClientIP(r.Context(), host)))
 	})
 }
 

@@ -7,11 +7,11 @@ Applications such as the demo e-commerce platform **ShopSphere** send business e
 out to the organization's registered endpoints, signs and delivers it asynchronously, retries failures
 with backoff, moves exhausted deliveries to a dead-letter queue, and supports replay.
 
-> **Status: Phase 4 of 6 complete.** Durable ingestion, signed asynchronous delivery, retries with
-> jitter and `Retry-After`, a dead-letter queue, replay (single, to an endpoint, by date range), and
-> recovery from worker crashes, Redis data loss and Redis outages all work and are covered by
-> failure-injection tests. **Not yet:** analytics API, rate limits, retention, Grafana and load tests
-> (Phase 5), and the ShopSphere demo (Phase 6). See [Roadmap](#roadmap).
+> **Status: Phase 5 of 6 complete.** Durable ingestion, signed asynchronous delivery, retries,
+> dead letters, replay and crash recovery (failure-injection tested), plus analytics, cross-worker
+> endpoint rate limits, auth throttling, retention, Prometheus/Grafana and measured load tests
+> ([docs/performance.md](docs/performance.md)). **Not yet:** the ShopSphere demo (Phase 6).
+> See [Roadmap](#roadmap).
 
 ## Architecture in one paragraph
 
@@ -158,9 +158,50 @@ its own pool (`hookflow_relay_direct_mode = 1`).
 |---|---|
 | `GET /health` | Liveness. 200 while the process serves HTTP; never checks dependencies. |
 | `GET /ready` | Readiness. 503 `not_ready` if PostgreSQL is down or the schema version doesn't match the binary; 200 `degraded` if only Redis is down; 503 `draining` during shutdown. |
-| `GET /metrics` | Prometheus metrics: HTTP rate/latency by route pattern, DB pool utilization, Go runtime. |
+| `GET /metrics` | Prometheus metrics (requires `Authorization: Bearer $METRICS_TOKEN` when set; mandatory in production). |
 
 Errors always use one envelope:
+
+## Analytics and monitoring
+
+**Analytics API** (`deliveries:read`), computed from hourly rollups and never by scanning history:
+
+* `GET /api/v1/analytics/overview?from=&to=`: events received, attempts, retries, delivered,
+  dead-lettered, success rate, average and p50/p95/p99 attempt latency, live backlog (due, scheduled,
+  in flight, open dead letters) and an hourly series.
+* `GET /api/v1/analytics/endpoints?from=&to=`: the same per endpoint, plus endpoint health.
+
+Counters are written in the same transaction as the attempt or event they count (exact, never
+double-counted) and **sharded** over 16 rows per hour to avoid hot-row contention. Percentiles come from
+a fixed latency histogram. See [ADR 0008](docs/decisions/0008-production-engineering.md).
+
+**Prometheus and Grafana:**
+
+```sh
+docker compose --profile monitoring up -d
+# Grafana http://localhost:3000 — "HookFlow overview" dashboard (16 panels)
+# Prometheus http://localhost:9090
+```
+
+Key metrics:
+
+| Metric | Shows |
+|---|---|
+| `hookflow_events_ingested_total{result}` | created, duplicate or rejected events |
+| `hookflow_delivery_attempts_total{outcome}`, `hookflow_delivery_attempt_duration_seconds` | delivery rate and latency |
+| `hookflow_queue_deliveries{state}`, `hookflow_queue_oldest_due_age_seconds` | backlog; a rising oldest age means workers are falling behind |
+| `hookflow_delivery_workers_busy` / `_total` | worker utilization |
+| `hookflow_relay_direct_mode`, `hookflow_reaper_expired_leases_total`, `hookflow_delivery_claim_conflicts_total` | recovery mechanisms at work |
+| `hookflow_db_pool_*` | database connection utilization |
+
+**Endpoint rate limits.** `rate_limit_per_second` on an endpoint is enforced across **all** worker
+processes with a Redis token bucket. A rate-limited delivery waits without consuming an attempt.
+
+**Load tests.** `scripts/loadtest.sh` runs k6 scenarios against the Compose stack; results and the
+test environment are in [docs/performance.md](docs/performance.md).
+
+**Security.** Auth throttling and account lockout, `/metrics` token, trusted proxies, security
+headers: see [docs/security.md](docs/security.md).
 
 ```json
 {"error": {"code": "not_found", "message": "resource not found", "request_id": "…"}}
@@ -218,6 +259,15 @@ configuration fails fast at startup, with every problem reported at once. Secret
 | `REAPER_INTERVAL` | `15s` | how often expired leases and dead consumers' messages are recovered |
 | `RECLAIM_MIN_IDLE` | `90s` | stream message idle time before another consumer takes it (≥ `LEASE_DURATION`) |
 | `REPLAY_POLL_INTERVAL` | `2s` | how often workers look for replay batches |
+| `METRICS_TOKEN` | empty | bearer token for `/metrics` (≥ 16 chars, required in production) |
+| `TRUSTED_PROXY_CIDRS` | empty | proxies whose `X-Forwarded-For` is trusted |
+| `AUTH_RATE_LIMIT_ENABLED` | `true` | login/register throttling and account lockout |
+| `LOGIN_RATE_LIMIT` / `LOGIN_RATE_WINDOW` | `20` / `5m` | logins per client IP |
+| `REGISTER_RATE_LIMIT` / `REGISTER_RATE_WINDOW` | `10` / `1h` | registrations per client IP |
+| `LOGIN_FAILURE_LIMIT` / `LOGIN_FAILURE_WINDOW` | `10` / `15m` | failed logins per account before lockout |
+| `RETENTION_INTERVAL` | `1h` | retention job interval |
+| `AUDIT_RETENTION_DAYS` / `STATS_RETENTION_DAYS` | `365` / `400` | audit log and analytics retention |
+| `QUEUE_SAMPLE_INTERVAL` | `15s` | refresh interval of queue-depth gauges |
 | `STREAM_NAME` / `STREAM_GROUP` / `STREAM_MAX_LEN` | `hookflow:deliveries` / `hookflow-workers` / `100000` | Redis Stream settings |
 
 The worker also requires `ENCRYPTION_KEY`: it decrypts endpoint secrets to sign requests.
@@ -260,5 +310,5 @@ scripts/        developer scripts
 | 2 | Organizations, auth (JWT + API keys), RBAC, endpoints, event ingestion, idempotency, audit log | ✅ done |
 | 3 | Delivery engine: relay, Redis Streams, leases, worker pool, HMAC signing, SSRF-safe client | ✅ done |
 | 4 | Retries with backoff/jitter, dead-letter queue, replay, crash recovery, graceful worker shutdown | ✅ done |
-| 5 | Metrics, analytics, rate limits, retention, security hardening, k6 load tests | ⏳ next |
-| 6 | ShopSphere demo with mock receivers, full API docs, diagrams | planned |
+| 5 | Metrics, analytics, rate limits, retention, security hardening, k6 load tests | ✅ done |
+| 6 | ShopSphere demo with mock receivers, full API docs, diagrams | ⏳ next |

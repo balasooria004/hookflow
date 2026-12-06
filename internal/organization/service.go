@@ -22,6 +22,7 @@ import (
 	"hookflow/internal/audit"
 	"hookflow/internal/auth"
 	"hookflow/internal/database"
+	"hookflow/internal/ratelimit"
 )
 
 // Organization is a tenant.
@@ -82,6 +83,22 @@ type Service struct {
 	pool   *pgxpool.Pool
 	hasher *auth.PasswordHasher
 	tokens *auth.TokenManager
+
+	// Optional failed-login lockout (see WithLoginLockout).
+	lockout      *ratelimit.FixedWindow
+	lockoutLimit int
+	lockoutTTL   time.Duration
+}
+
+// WithLoginLockout refuses logins for an account after limit failed attempts
+// within window. Failures are counted per email whether or not the account
+// exists, so a lockout response does not reveal which emails are registered.
+// This stops distributed password guessing that per-IP limits miss; the
+// trade-off is that an attacker can temporarily lock a victim's account,
+// which is why the window is short and successful logins reset the count.
+func (s *Service) WithLoginLockout(fw *ratelimit.FixedWindow, limit int, window time.Duration) *Service {
+	s.lockout, s.lockoutLimit, s.lockoutTTL = fw, limit, window
+	return s
 }
 
 // NewService returns a Service.
@@ -183,16 +200,33 @@ var errBadLogin = apperr.Unauthenticated("invalid email or password")
 // Login verifies credentials and returns an access token.
 func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) {
 	email, _ := normalizeEmail(in.Email)
+	lockKey := "login_failures:" + email
+	if s.lockout != nil && email != "" {
+		// Redis errors fail open: the login proceeds (bcrypt still slows guessing).
+		if d, _ := s.lockout.Exceeded(ctx, lockKey, s.lockoutLimit); !d.Allowed {
+			return AuthResult{}, apperr.RateLimited("too many failed login attempts for this account; retry later", d.RetryAfter)
+		}
+	}
+	fail := func() (AuthResult, error) {
+		if s.lockout != nil && email != "" {
+			_, _ = s.lockout.Hit(ctx, lockKey, s.lockoutLimit, s.lockoutTTL)
+		}
+		return AuthResult{}, errBadLogin
+	}
+
 	user, hash, err := getUserByEmail(ctx, s.pool, email)
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.hasher.VerifyDummy(in.Password) // equalize timing for unknown emails
-		return AuthResult{}, errBadLogin
+		return fail()
 	}
 	if err != nil {
 		return AuthResult{}, err
 	}
 	if !s.hasher.Verify(hash, in.Password) {
-		return AuthResult{}, errBadLogin
+		return fail()
+	}
+	if s.lockout != nil {
+		_ = s.lockout.Reset(ctx, lockKey)
 	}
 
 	memberships, err := listMemberships(ctx, s.pool, user.ID)

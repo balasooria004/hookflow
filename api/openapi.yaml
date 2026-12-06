@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: HookFlow API
-  version: 0.4.0
+  version: 0.5.0
   description: |
     Reliable multi-tenant webhook delivery infrastructure.
 
@@ -23,7 +23,7 @@ info:
     Scope as of Phase 4: auth, organizations, members, API keys, endpoints, events, deliveries
     (with attempt and replay history), dead letters, replay (single, event-to-endpoint, date-range
     batches) and audit logs. The outgoing webhook request is described under `webhooks`.
-    Analytics arrive in Phase 5.
+    Phase 5 adds analytics, endpoint rate limits and auth throttling (429 with Retry-After).
 servers:
   - url: http://localhost:8080
 security:
@@ -37,6 +37,7 @@ tags:
   - name: deliveries
   - name: dead-letters
   - name: replays
+  - name: analytics
   - name: audit
   - name: operations
 
@@ -67,6 +68,7 @@ paths:
         "201": { description: Registered, content: { application/json: { schema: { $ref: "#/components/schemas/AuthResult" } } } }
         "409": { $ref: "#/components/responses/Conflict" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
 
   /api/v1/auth/login:
     post:
@@ -92,6 +94,7 @@ paths:
         "200": { description: Logged in, content: { application/json: { schema: { $ref: "#/components/schemas/AuthResult" } } } }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
 
   /api/v1/organizations/me:
     get:
@@ -726,6 +729,43 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ReplayBatch" } } } }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /api/v1/analytics/overview:
+    get:
+      tags: [analytics]
+      summary: Organization delivery analytics
+      operationId: getAnalyticsOverview
+      description: |
+        Computed from hourly rollups (the window start is rounded down to the hour), so the cost
+        does not grow with history. `backlog` is live and not windowed.
+      x-required-permission: deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/WindowFrom"
+        - $ref: "#/components/parameters/WindowTo"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AnalyticsOverview" } } } }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/analytics/endpoints:
+    get:
+      tags: [analytics]
+      summary: Per-endpoint delivery analytics
+      operationId: getAnalyticsEndpoints
+      x-required-permission: deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/WindowFrom"
+        - $ref: "#/components/parameters/WindowTo"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  window: { $ref: "#/components/schemas/AnalyticsWindow" }
+                  data: { type: array, items: { $ref: "#/components/schemas/EndpointAnalytics" } }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
   /api/v1/audit-logs:
     get:
       tags: [audit]
@@ -815,6 +855,16 @@ components:
       name: limit
       in: query
       schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    WindowFrom:
+      name: from
+      in: query
+      schema: { type: string, format: date-time }
+      description: Start of the window (default 24 hours before `to`); rounded down to the hour.
+    WindowTo:
+      name: to
+      in: query
+      schema: { type: string, format: date-time }
+      description: End of the window (default now). At most 90 days after `from`.
     Cursor:
       name: cursor
       in: query
@@ -1021,6 +1071,61 @@ components:
         created_at: { type: string, format: date-time }
         started_at: { type: [string, "null"], format: date-time }
         completed_at: { type: [string, "null"], format: date-time }
+    AnalyticsWindow:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+    DeliveryAnalytics:
+      type: object
+      properties:
+        attempts: { type: integer }
+        successful_attempts: { type: integer }
+        failed_attempts: { type: integer }
+        retries: { type: integer, description: Attempts after the first one of a delivery }
+        delivered: { type: integer }
+        dead_lettered: { type: integer }
+        success_rate: { type: [number, "null"], description: "delivered / (delivered + dead_lettered)" }
+        attempt_success_rate: { type: [number, "null"] }
+        avg_latency_ms: { type: [number, "null"] }
+        p50_latency_ms: { type: [number, "null"] }
+        p95_latency_ms: { type: [number, "null"], description: Interpolated from fixed histogram buckets }
+        p99_latency_ms: { type: [number, "null"] }
+    Backlog:
+      type: object
+      properties:
+        due: { type: integer, description: Ready to be attempted now }
+        scheduled: { type: integer, description: Waiting for a retry time }
+        in_flight: { type: integer }
+        open_dead_letters: { type: integer }
+    AnalyticsOverview:
+      type: object
+      properties:
+        window: { $ref: "#/components/schemas/AnalyticsWindow" }
+        events_received: { type: integer }
+        delivery: { $ref: "#/components/schemas/DeliveryAnalytics" }
+        backlog: { $ref: "#/components/schemas/Backlog" }
+        series:
+          type: array
+          items:
+            type: object
+            properties:
+              hour: { type: string, format: date-time }
+              events: { type: integer }
+              attempts: { type: integer }
+              delivered: { type: integer }
+              dead_lettered: { type: integer }
+    EndpointAnalytics:
+      type: object
+      properties:
+        endpoint_id: { type: string, format: uuid }
+        name: { type: string }
+        enabled: { type: boolean }
+        consecutive_failures: { type: integer }
+        last_success_at: { type: [string, "null"], format: date-time }
+        last_failure_at: { type: [string, "null"], format: date-time }
+        delivery: { $ref: "#/components/schemas/DeliveryAnalytics" }
+        backlog: { $ref: "#/components/schemas/Backlog" }
     AuditLog:
       type: object
       properties:
@@ -1075,4 +1180,9 @@ components:
     NotFound: { description: Not found (including other tenants' resources), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
     Conflict: { description: Conflicts with current state, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
     PayloadTooLarge: { description: Body exceeds the configured limit, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After: { schema: { type: integer }, description: Seconds until the request may be retried }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     ValidationFailed: { description: Field validation failed, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }

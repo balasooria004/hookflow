@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +26,7 @@ import (
 
 	"hookflow/internal/database"
 	"hookflow/internal/retry"
+	"hookflow/internal/stats"
 )
 
 var (
@@ -56,6 +58,8 @@ type Job struct {
 	SecretCiphertext []byte
 	SecretKeyVersion int16
 	MaxConcurrency   int
+	// RateLimitPerSecond is the endpoint's delivery rate limit (nil: none).
+	RateLimitPerSecond *int
 
 	RetrySchedule []int32
 }
@@ -92,13 +96,13 @@ func (s *Store) Claim(ctx context.Context, id uuid.UUID, workerID string, leaseD
 		RETURNING d.id, d.organization_id, d.event_id, d.endpoint_id, d.replay_of_delivery_id, d.attempt_count,
 		          e.event_type, e.data, e.metadata, e.created_at,
 		          w.url, w.enabled, w.deleted_at IS NOT NULL, w.signing_secret_ciphertext,
-		          w.signing_secret_key_version, w.max_concurrency,
+		          w.signing_secret_key_version, w.max_concurrency, w.rate_limit_per_second,
 		          o.retry_schedule_seconds`,
 		id, workerID, j.LeaseToken, leaseDuration.Seconds()).
 		Scan(&j.DeliveryID, &j.OrganizationID, &j.EventID, &j.EndpointID, &j.ReplayOf, &j.Attempt,
 			&j.EventType, &j.EventData, &j.EventMetadata, &j.EventCreatedAt,
 			&j.URL, &j.EndpointEnabled, &j.EndpointDeleted, &j.SecretCiphertext,
-			&j.SecretKeyVersion, &j.MaxConcurrency, &j.RetrySchedule)
+			&j.SecretKeyVersion, &j.MaxConcurrency, &j.RateLimitPerSecond, &j.RetrySchedule)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotClaimable
 	}
@@ -174,17 +178,63 @@ func (s *Store) Complete(ctx context.Context, j *Job, a AttemptRecord, d retry.D
 			return fmt.Errorf("insert attempt: %w", err)
 		}
 
+		// Endpoint health. Every worker delivering to an endpoint would update
+		// this same row, serializing their commits on its row lock (measured in
+		// the Phase 5 load tests as a ~250 deliveries/s ceiling per endpoint).
+		// Successes therefore write only when health actually changes or
+		// last_success_at is over a second old; rows not matching the WHERE are
+		// not locked. Failures always increment, keeping the count exact.
 		if _, err := tx.Exec(ctx, `
 			UPDATE webhook_endpoints
 			   SET consecutive_failures = CASE WHEN $3 THEN 0 ELSE consecutive_failures + 1 END,
 			       last_success_at = CASE WHEN $3 THEN now() ELSE last_success_at END,
 			       last_failure_at = CASE WHEN $3 THEN last_failure_at ELSE now() END
-			 WHERE organization_id = $1 AND id = $2`,
+			 WHERE organization_id = $1 AND id = $2
+			   AND (NOT $3 OR consecutive_failures <> 0 OR last_success_at IS NULL
+			        OR last_success_at < now() - interval '1 second')`,
 			j.OrganizationID, j.EndpointID, success); err != nil {
 			return fmt.Errorf("update endpoint health: %w", err)
 		}
-		return nil
+		return recordStats(ctx, tx, j, a, d)
 	})
+}
+
+// recordStats increments the hourly analytics rollup in the same transaction
+// as the attempt, on a random shard to spread row-lock contention between
+// workers delivering to the same endpoint (see migration 000007).
+func recordStats(ctx context.Context, tx pgx.Tx, j *Job, a AttemptRecord, d retry.Decision) error {
+	b2i := func(b bool) int64 {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	latency := a.Duration.Milliseconds()
+	bucket := stats.BucketIndex(latency)
+	buckets := make([]int64, stats.NumBuckets)
+	buckets[bucket] = 1
+	_, err := tx.Exec(ctx, `
+		INSERT INTO delivery_stats_hourly AS s (organization_id, endpoint_id, bucket_start, shard, attempts, successes,
+		    retryable_failures, permanent_failures, retries, delivered, dead_lettered, latency_sum_ms, latency_buckets)
+		VALUES ($1, $2, date_trunc('hour', now()), $3, 1, $4, $5, $6, $7, $8, $9, $10, $11)
+		ON CONFLICT (organization_id, endpoint_id, bucket_start, shard) DO UPDATE SET
+		    attempts           = s.attempts + 1,
+		    successes          = s.successes + EXCLUDED.successes,
+		    retryable_failures = s.retryable_failures + EXCLUDED.retryable_failures,
+		    permanent_failures = s.permanent_failures + EXCLUDED.permanent_failures,
+		    retries            = s.retries + EXCLUDED.retries,
+		    delivered          = s.delivered + EXCLUDED.delivered,
+		    dead_lettered      = s.dead_lettered + EXCLUDED.dead_lettered,
+		    latency_sum_ms     = s.latency_sum_ms + EXCLUDED.latency_sum_ms,
+		    latency_buckets[$12] = s.latency_buckets[$12] + 1`,
+		j.OrganizationID, j.EndpointID, rand.IntN(16),
+		b2i(a.Outcome == retry.Success), b2i(a.Outcome == retry.Retryable), b2i(a.Outcome == retry.Permanent),
+		b2i(j.Attempt > 1), b2i(d.Status == retry.StatusDelivered), b2i(d.Status == retry.StatusFailed),
+		latency, buckets, bucket+1) // SQL arrays are 1-based
+	if err != nil {
+		return fmt.Errorf("record delivery stats: %w", err)
+	}
+	return nil
 }
 
 // Defer hands a claimed delivery back without consuming an attempt (used

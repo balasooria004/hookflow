@@ -56,6 +56,22 @@ type AuthConfig struct {
 	JWTIssuer  string
 	TokenTTL   time.Duration
 	BcryptCost int
+	RateLimit  AuthRateLimit
+}
+
+// AuthRateLimit throttles authentication endpoints (brute force, abuse).
+type AuthRateLimit struct {
+	Enabled bool
+	// LoginPerIP login attempts per client IP per LoginWindow.
+	LoginPerIP  int
+	LoginWindow time.Duration
+	// RegisterPerIP registrations per client IP per RegisterWindow.
+	RegisterPerIP  int
+	RegisterWindow time.Duration
+	// FailedLoginsPerEmail failed logins for one account per FailedLoginWindow
+	// before further attempts are refused (stops distributed guessing).
+	FailedLoginsPerEmail int
+	FailedLoginWindow    time.Duration
 }
 
 // SecurityConfig controls secret encryption and outbound-request (SSRF) policy.
@@ -67,6 +83,11 @@ type SecurityConfig struct {
 	// AllowedDestinationCIDRs are private ranges explicitly allowed as webhook
 	// destinations (e.g. the Docker network for the local demo). Empty in production.
 	AllowedDestinationCIDRs []netip.Prefix
+	// MetricsToken, if set, is required as a bearer token on /metrics.
+	MetricsToken string
+	// TrustedProxyCIDRs are load balancers whose X-Forwarded-For is trusted
+	// for the client IP (rate limits, audit). Empty: use the TCP peer.
+	TrustedProxyCIDRs []netip.Prefix
 }
 
 // EventsConfig controls event ingestion.
@@ -147,6 +168,12 @@ type WorkerConfig struct {
 	ReclaimMinIdle time.Duration
 	// ReplayPollInterval is how often the worker looks for replay batches.
 	ReplayPollInterval time.Duration
+	// RetentionInterval is how often old data is deleted.
+	RetentionInterval  time.Duration
+	AuditRetentionDays int
+	StatsRetentionDays int
+	// QueueSampleInterval is how often queue-depth gauges are refreshed.
+	QueueSampleInterval time.Duration
 }
 
 // FromEnv loads configuration from the process environment.
@@ -193,29 +220,44 @@ func Load(lookup func(string) (string, bool), component Component) (Config, erro
 			PoolSize:     l.int("REDIS_POOL_SIZE", 20),
 		},
 		Worker: WorkerConfig{
-			ID:                 l.str("WORKER_ID", defaultWorkerID()),
-			OpsAddr:            l.str("WORKER_OPS_ADDR", ":9091"),
-			Concurrency:        l.int("WORKER_CONCURRENCY", 20),
-			DeliveryTimeout:    l.duration("DELIVERY_TIMEOUT", 10*time.Second),
-			LeaseDuration:      l.duration("LEASE_DURATION", 60*time.Second),
-			RelayPollInterval:  l.duration("RELAY_POLL_INTERVAL", 500*time.Millisecond),
-			RelayBatchSize:     l.int("RELAY_BATCH_SIZE", 200),
-			RedispatchAfter:    l.duration("REDISPATCH_AFTER", 30*time.Second),
-			StreamName:         l.str("STREAM_NAME", "hookflow:deliveries"),
-			StreamGroup:        l.str("STREAM_GROUP", "hookflow-workers"),
-			StreamMaxLen:       int64(l.int("STREAM_MAX_LEN", 100000)),
-			ReaperInterval:     l.duration("REAPER_INTERVAL", 15*time.Second),
-			ReclaimMinIdle:     l.duration("RECLAIM_MIN_IDLE", 90*time.Second),
-			ReplayPollInterval: l.duration("REPLAY_POLL_INTERVAL", 2*time.Second),
+			ID:                  l.str("WORKER_ID", defaultWorkerID()),
+			OpsAddr:             l.str("WORKER_OPS_ADDR", ":9091"),
+			Concurrency:         l.int("WORKER_CONCURRENCY", 20),
+			DeliveryTimeout:     l.duration("DELIVERY_TIMEOUT", 10*time.Second),
+			LeaseDuration:       l.duration("LEASE_DURATION", 60*time.Second),
+			RelayPollInterval:   l.duration("RELAY_POLL_INTERVAL", 500*time.Millisecond),
+			RelayBatchSize:      l.int("RELAY_BATCH_SIZE", 200),
+			RedispatchAfter:     l.duration("REDISPATCH_AFTER", 30*time.Second),
+			StreamName:          l.str("STREAM_NAME", "hookflow:deliveries"),
+			StreamGroup:         l.str("STREAM_GROUP", "hookflow-workers"),
+			StreamMaxLen:        int64(l.int("STREAM_MAX_LEN", 100000)),
+			ReaperInterval:      l.duration("REAPER_INTERVAL", 15*time.Second),
+			ReclaimMinIdle:      l.duration("RECLAIM_MIN_IDLE", 90*time.Second),
+			ReplayPollInterval:  l.duration("REPLAY_POLL_INTERVAL", 2*time.Second),
+			RetentionInterval:   l.duration("RETENTION_INTERVAL", time.Hour),
+			AuditRetentionDays:  l.int("AUDIT_RETENTION_DAYS", 365),
+			StatsRetentionDays:  l.int("STATS_RETENTION_DAYS", 400),
+			QueueSampleInterval: l.duration("QUEUE_SAMPLE_INTERVAL", 15*time.Second),
 		},
 		Auth: AuthConfig{
 			JWTIssuer:  l.str("JWT_ISSUER", "hookflow"),
 			TokenTTL:   l.duration("JWT_TTL", time.Hour),
 			BcryptCost: l.int("BCRYPT_COST", 12),
+			RateLimit: AuthRateLimit{
+				Enabled:              l.bool("AUTH_RATE_LIMIT_ENABLED", true),
+				LoginPerIP:           l.int("LOGIN_RATE_LIMIT", 20),
+				LoginWindow:          l.duration("LOGIN_RATE_WINDOW", 5*time.Minute),
+				RegisterPerIP:        l.int("REGISTER_RATE_LIMIT", 10),
+				RegisterWindow:       l.duration("REGISTER_RATE_WINDOW", time.Hour),
+				FailedLoginsPerEmail: l.int("LOGIN_FAILURE_LIMIT", 10),
+				FailedLoginWindow:    l.duration("LOGIN_FAILURE_WINDOW", 15*time.Minute),
+			},
 		},
 		Security: SecurityConfig{
 			AllowInsecureHTTP:       l.bool("ALLOW_INSECURE_HTTP", false),
 			AllowedDestinationCIDRs: l.cidrs("SSRF_ALLOWED_CIDRS"),
+			MetricsToken:            l.str("METRICS_TOKEN", ""),
+			TrustedProxyCIDRs:       l.cidrs("TRUSTED_PROXY_CIDRS"),
 		},
 		Events: EventsConfig{
 			MaxPayloadBytes: int64(l.int("MAX_EVENT_PAYLOAD_BYTES", 256*1024)),
@@ -283,7 +325,13 @@ func (c *Config) validate(l *loader) {
 	if c.HTTP.ShutdownDrainDelay < 0 || c.HTTP.ShutdownDrainDelay >= c.HTTP.ShutdownTimeout {
 		l.fail("SHUTDOWN_DRAIN_DELAY", "must be >= 0 and less than SHUTDOWN_TIMEOUT")
 	}
+	if c.Security.MetricsToken != "" && len(c.Security.MetricsToken) < 16 {
+		l.fail("METRICS_TOKEN", "must be at least 16 characters")
+	}
 	if c.Environment == EnvProduction {
+		if c.Security.MetricsToken == "" {
+			l.fail("METRICS_TOKEN", "is required in production (protects /metrics)")
+		}
 		if strings.Contains(string(c.Security.EncryptionKey), devOnlyMarker) {
 			l.fail("ENCRYPTION_KEY", "the .env.example placeholder must not be used in production")
 		}
@@ -334,6 +382,18 @@ func (c *Config) validateWorker(l *loader) {
 	if w.ReplayPollInterval < 100*time.Millisecond || w.ReplayPollInterval > 10*time.Minute {
 		l.fail("REPLAY_POLL_INTERVAL", "must be between 100ms and 10m")
 	}
+	if w.RetentionInterval < time.Second || w.RetentionInterval > 24*time.Hour {
+		l.fail("RETENTION_INTERVAL", "must be between 1s and 24h")
+	}
+	if w.AuditRetentionDays < 1 || w.AuditRetentionDays > 3650 {
+		l.fail("AUDIT_RETENTION_DAYS", "must be between 1 and 3650")
+	}
+	if w.StatsRetentionDays < 1 || w.StatsRetentionDays > 3650 {
+		l.fail("STATS_RETENTION_DAYS", "must be between 1 and 3650")
+	}
+	if w.QueueSampleInterval < time.Second || w.QueueSampleInterval > 5*time.Minute {
+		l.fail("QUEUE_SAMPLE_INTERVAL", "must be between 1s and 5m")
+	}
 }
 
 func (c *Config) validateAPI(l *loader) {
@@ -345,6 +405,14 @@ func (c *Config) validateAPI(l *loader) {
 	}
 	if c.Auth.BcryptCost < 4 || c.Auth.BcryptCost > 31 {
 		l.fail("BCRYPT_COST", "must be between 4 and 31")
+	}
+	if rl := c.Auth.RateLimit; rl.Enabled {
+		if rl.LoginPerIP < 1 || rl.RegisterPerIP < 1 || rl.FailedLoginsPerEmail < 1 {
+			l.fail("LOGIN_RATE_LIMIT", "auth rate limits must be at least 1 (or set AUTH_RATE_LIMIT_ENABLED=false)")
+		}
+		if rl.LoginWindow <= 0 || rl.RegisterWindow <= 0 || rl.FailedLoginWindow <= 0 {
+			l.fail("LOGIN_RATE_WINDOW", "auth rate-limit windows must be positive durations")
+		}
 	}
 	if c.Events.MaxPayloadBytes < 1024 || c.Events.MaxPayloadBytes > 10*1024*1024 {
 		l.fail("MAX_EVENT_PAYLOAD_BYTES", "must be between 1024 and 10485760")

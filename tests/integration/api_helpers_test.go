@@ -65,12 +65,12 @@ func testAPI(t *testing.T) http.Handler {
 	t.Helper()
 	apiOnce.Do(func() {
 		logger := testLogger()
-		v1, err := api.NewV1Handlers(env.pool, testAPIConfig(), testResolver{}, logger)
+		reg := metrics.NewRegistry()
+		v1, err := api.NewV1Handlers(env.pool, env.redis, testAPIConfig(), testResolver{}, logger, reg)
 		if err != nil {
 			apiErr = err
 			return
 		}
-		reg := metrics.NewRegistry()
 		apiHandler = api.NewRouter(api.Deps{
 			Logger:      logger,
 			Health:      health.NewHandler(logger, time.Second),
